@@ -19,6 +19,8 @@ import json
 import logging
 from typing import Dict, List, Optional, Union
 
+from netlapse.registry.dialects import translate
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,10 +40,12 @@ def resolve_commands(
         platform_slug: the device's platform slug (v_device_detail).
 
     Returns:
-        The override list for this platform if one exists, else the default.
+        The override list for this platform if one exists, else the default
+        translated into the platform's built-in dialect (registry/dialects.py;
+        unchanged for platforms that take the default syntax).
     """
     if not command_map:
-        return default_commands
+        return translate(default_commands, platform_slug)
 
     if isinstance(command_map, str):
         try:
@@ -50,9 +54,12 @@ def resolve_commands(
             logger.warning(
                 "command_map is not valid JSON; falling back to default commands"
             )
-            return default_commands
+            return translate(default_commands, platform_slug)
 
     if not isinstance(command_map, dict):
-        return default_commands
+        return translate(default_commands, platform_slug)
 
-    return command_map.get(platform_slug or "", default_commands)
+    override = command_map.get(platform_slug or "")
+    if override is not None:
+        return override
+    return translate(default_commands, platform_slug)

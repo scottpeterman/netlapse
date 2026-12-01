@@ -202,6 +202,12 @@ class ParseEngine:
         vendor = platform_profile.split("_")[0] if platform_profile else ""
         if not vendor:
             return ParseResult(success=False, error="no vendor")
+        # The filter drops terms of 2 chars or less, so a short vendor
+        # prefix ("hp") would filter nothing and score every template in
+        # the database. "hp" is also two unrelated families (ProCurve,
+        # Comware); the full profile keeps the fallback to the right one.
+        if len(vendor) <= 2:
+            vendor = platform_profile
 
         try:
             cleaned = self._clean_output(raw_output)
@@ -363,15 +369,20 @@ class ParseEngine:
         # Pattern: hostname + prompt char + optional space + command
         # Matches: router#show ip arp, user@switch> show arp no-resolve,
         # switch(config)#show version, hostname$ display arp
+        # Comware/VRP prompts wrap the hostname instead of ending in a
+        # prompt char: <host> (user view) and [host] (system view).
+        prompt_head = (
+            r"(?:<[\w\-\.@/]+>|\[[\w\-\.@/]+\]|[\w\-\.@/]+[\#\>\$\)])"
+        )
         prompt_cmd_pattern = re.compile(
-            r"^[\w\-\.@/]+[\#\>\$\)]\s*"
+            r"^" + prompt_head + r"\s*"
             r"(show|display|get|dir|bash)\s+",
             re.IGNORECASE,
         )
 
         # Trailing prompt pattern (line is JUST a prompt, no command)
         trailing_prompt_pattern = re.compile(
-            r"^[\w\-\.@/]+[\#\>\$\)]\s*$"
+            r"^" + prompt_head + r"\s*$"
         )
 
         # ── Strategy 1: find last command echo with hostname ─────

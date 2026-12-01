@@ -500,7 +500,7 @@ A single-page app with no build step: vanilla JS ES modules, a hash router, and 
 
 ### Platforms
 
-Thirteen platforms are seeded with their SSH behavior. The `slug` is what devices reference and what `captures.yaml` override keys match; `profile` is the template-matching key (they differ on a few platforms, so author overrides with the slug):
+Fourteen platforms are seeded with their SSH behavior. The `slug` is what devices reference and what `captures.yaml` override keys match; `profile` is the template-matching key (they differ on a few platforms, so author overrides with the slug):
 
 | Platform | Slug | Profile | Paging command | Enable | Legacy SSH |
 |---|---|---|---|---|---|
@@ -516,9 +516,12 @@ Thirteen platforms are seeded with their SSH behavior. The `slug` is what device
 | F5 TMOS | `f5_tmos` | `f5_tmsh` | `modify cli preference pager disabled` | | |
 | HP ProCurve | `hp_procurve` | `hp_procurve` | `no page` | | ✓ |
 | HP Comware | `hp_comware` | `hp_comware` | `screen-length disable` | | ✓ |
+| Aruba AOS-CX | `aruba_aoscx` | `aruba_aoscx` | `no page` | | |
 | Dell OS10 | `dell_os10` | `dell_os10` | `terminal length 0` | | |
 
 Legacy SSH can also be forced on or off per device. When active, the client offers DH group1 / 3DES and forces `ssh-rsa` (SHA-1) signatures for pre-2014 servers that don't support RFC 8332.
+
+The HPE/Aruba platforms (ArubaOS-CX, ArubaOS-Switch/ProCurve, Comware) have their own CLI. netlapse translates the default capture commands into their syntax natively (`netlapse/registry/dialects.py`), so `captures.yaml` needs no entries for them; a platform key there still overrides. Their templates ship in `tfsm_templates.db`. An install whose template database predates them picks them up with `python -m netlapse fetch-templates --force`, which replaces the whole local database, including templates added in Template Lab.
 
 ### Storage
 

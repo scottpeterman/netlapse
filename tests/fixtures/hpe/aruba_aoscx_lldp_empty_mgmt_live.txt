@@ -1,0 +1,14 @@
+Port                           : 1/1/7
+Neighbor Entries               : 1
+Neighbor Entries Deleted       : 0
+Neighbor Entries Dropped       : 0
+Neighbor Entries Aged-Out      : 0
+Neighbor System-Name           :
+Neighbor System-Description    :
+Neighbor Chassis-ID            : 02:00:00:00:51:10
+Neighbor Management-Address    :
+Chassis Capabilities Available :
+Chassis Capabilities Enabled   :
+Neighbor Port-ID               : 02:00:00:00:51:10
+Neighbor Port-Desc             :
+TTL                            : 121

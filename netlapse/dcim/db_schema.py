@@ -28,7 +28,7 @@ from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA_SQL = """
 -- ============================================================================
@@ -450,6 +450,7 @@ DEFAULT_PLATFORMS = [
     ("F5 TMOS", "f5_tmos", "f5", "f5_tmsh", "modify cli preference pager disabled", None, 0),
     ("HP ProCurve", "hp_procurve", "hp", "hp_procurve", "no page", None, 1),
     ("HP Comware", "hp_comware", "hp", "hp_comware", "screen-length disable", None, 1),
+    ("Aruba AOS-CX", "aruba_aoscx", "hp", "aruba_aoscx", "no page", None, 0),
     ("Dell OS10", "dell_os10", "dell", "dell_os10", "terminal length 0", None, 0),
 ]
 
@@ -1140,6 +1141,28 @@ class NetlapseDB:
                     "Migration v9 → v10 complete (%d default job(s) set to "
                     "'seed'; sync re-promotes any the catalog defines)", demoted,
                 )
+
+            if current < 11:
+                # v10 → v11: Add the Aruba AOS-CX platform to existing installs.
+                # Fresh databases get it from DEFAULT_PLATFORMS; INSERT OR
+                # IGNORE leaves an operator's own aruba_aoscx row untouched.
+                logger.info("Migrating v10 → v11: add aruba_aoscx platform")
+                cursor = self.conn.cursor()
+                cursor.execute("SELECT id FROM dcim_manufacturer WHERE slug = 'hp'")
+                row = cursor.fetchone()
+                cursor.execute(
+                    "INSERT OR IGNORE INTO dcim_platform "
+                    "(name, slug, manufacturer_id, platform_profile, "
+                    "paging_disable_command, enable_command, legacy_ssh) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("Aruba AOS-CX", "aruba_aoscx", row[0] if row else None,
+                     "aruba_aoscx", "no page", None, 0),
+                )
+                cursor.execute(
+                    "INSERT INTO schema_version (version) VALUES (?)", (11,)
+                )
+                self.conn.commit()
+                logger.info("Migration v10 → v11 complete")
 
         return False
 

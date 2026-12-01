@@ -48,6 +48,13 @@ def filter_ansi_sequences(text: str) -> str:
     if not text:
         return text
 
+    # A cursor move to column 0/1 of some row ("\x1b[24;1H") is a line break.
+    # ArubaOS-Switch (ProCurve) redraws its prompt with absolute addressing
+    # and no newline; stripping the escape alone glues the prompt onto the
+    # preceding text ("no pagelab-sw01#", or onto the last line of a command's
+    # output), which breaks prompt detection and the trailing-prompt strip.
+    text = re.sub(r'\x1b\[\d+;[01]H', '\n', text)
+
     ansi_pattern = (
         r'\x1b\[[0-9;?]*[a-zA-Z]'   # CSI sequences
         r'|\x1b[()][AB012]'          # Character set selection

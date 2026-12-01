@@ -164,6 +164,15 @@ def parse_platform(platform_str: str) -> Tuple[str, str, str]:
     if p.startswith("Fortinet") or p.startswith("FortiGate"):
         return "fortinet", "fortinet_fortios", ""
 
+    # HPE/Aruba is three CLI families. Comware says so; ArubaOS-CX images are
+    # XX.10.xx ("Aruba JL726A ML.10.13.1040"); everything else HP/Aruba is
+    # ArubaOS-Switch/ProCurve (KB.16.xx, YC.16.xx, ...).
+    if "Comware" in p or p.startswith("H3C"):
+        return "hp", "hp_comware", ""
+    if (p.startswith(("HP", "Aruba"))
+            and ("AOS-CX" in p or "ArubaOS-CX" in p
+                 or re.search(r"\b[A-Z]{2}\.10\.\d", p))):
+        return "hp", "aruba_aoscx", ""
     if p.startswith("HP") or p.startswith("Aruba"):
         return "hp", "hp_procurve", ""
 

@@ -14,6 +14,10 @@
 #                  (dcim_platform) — that is what devices reference and what
 #                  decides whether an override fires. `definitions validate`
 #                  warns about keys that match no known platform.
+#                  Platforms with their own CLI dialect (hp_comware,
+#                  hp_procurve, aruba_aoscx) translate the `default` command
+#                  natively (netlapse/registry/dialects.py); a key here for
+#                  one of them overrides that.
 #   parse        : optional TextFSM template-name pin (advisory).
 #   interval     : collection cadence in seconds (a property of the capture —
 #                  to run the same command at a different cadence somewhere,

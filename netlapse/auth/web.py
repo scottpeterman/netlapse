@@ -495,7 +495,30 @@ async def login_page(request: Request):
         token = request.cookies.get(COOKIE_NAME)
         if token and manager.resolve(token):
             return RedirectResponse(url="/", status_code=302)
-    return HTMLResponse(_LOGIN_HTML)
+    return HTMLResponse(_LOGIN_HTML.replace("<!--HOSTWARN-->", _wildcard_host_warning(request)))
+
+
+# Wildcard bind addresses are not destinations. A page opened at one of them
+# loads, but the session cookie is scoped to that host, and the WebSocket
+# (which ws.js has to send to loopback because browsers refuse 0.0.0.0)
+# arrives without it: /ws is rejected and live progress never shows.
+_WILDCARD_LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}
+
+
+def _wildcard_host_warning(request: Request) -> str:
+    loopback = _WILDCARD_LOOPBACK.get((request.url.hostname or "").strip("[]"))
+    if not loopback:
+        return ""
+    port = f":{request.url.port}" if request.url.port else ""
+    url = f"{request.url.scheme}://{loopback}{port}/login"
+    if request.url.query:
+        url += "?" + request.url.query
+    return (
+        '<div class="warn"><b>' + request.url.hostname + '</b> is the bind address, not one '
+        'to browse to. Signing in here works, but live updates (the Jobs and '
+        'Collection progress) will not connect. Open <a href="' + url + '">' + url + '</a> '
+        'instead, or the server\'s hostname or IP.</div>'
+    )
 
 
 class LoginBody(BaseModel):
@@ -683,6 +706,9 @@ _LOGIN_HTML = """<!DOCTYPE html>
         background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer}
   button:disabled{opacity:.6;cursor:default}
   .err{margin-top:14px;font-size:13px;color:var(--err);min-height:16px}
+  .warn{margin:0 0 6px;padding:10px 12px;border:1px solid #b45309;border-radius:8px;
+        background:rgba(180,83,9,.15);color:#fcd34d;font-size:12.5px;line-height:1.45}
+  .warn a{color:#fde68a}
 </style></head><body>
   <form class="card" id="f">
     <div class="brand">
@@ -691,6 +717,7 @@ _LOGIN_HTML = """<!DOCTYPE html>
         <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg></div>
       <div><h1>Netlapse</h1><p>Sign in to continue</p></div>
     </div>
+    <!--HOSTWARN-->
     <label for="u">Username</label>
     <input id="u" name="username" autocomplete="username" autofocus>
     <label for="p">Password</label>
