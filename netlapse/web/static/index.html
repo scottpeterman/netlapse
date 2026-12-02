@@ -121,10 +121,11 @@
                     <h1 class="topbar-title" id="topbar-title">Dashboard</h1>
                 </div>
                 <div class="topbar-right">
-                    <code class="tag-mono">:8888</code>
+                    <code class="tag-mono" id="topbar-port"></code>
                     <span class="text-muted">Oxidized-compatible</span>
                 </div>
             </header>
+            <script>document.getElementById('topbar-port').textContent = ':' + (location.port || (location.protocol === 'https:' ? '443' : '80'));</script>
             <div class="content" id="content">
                 <div class="loading">Loading…</div>
             </div>
