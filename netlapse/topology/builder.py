@@ -11,6 +11,11 @@ state says how well the two ends agree:
               vendors, and the reason SC2's strict port match drops links.
               Finally, when each device lists the other exactly once, that
               single pair is confirmed even if neither port id is usable.
+              A port id that is not an interface name (description text,
+              ifIndex, MAC) is first resolved the way SC2 does — the port
+              description if that is an interface name — and then against
+              the far end's own interface descriptions from its interfaces
+              capture, which turns Junos "Port info" back into a port.
   one_sided   the far end is in DCIM and has LLDP data at this time, but
               does not claim us back. Stale entry, LLDP off on that port,
               or a name collision — worth a look.
@@ -34,9 +39,12 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from netlapse.topology.history import CaptureReader
 from netlapse.topology.lldp import NeighborClaim, normalize_records, records_from_envelope
-from netlapse.topology.names import NameResolver, display_interface, interface_key
+from netlapse.topology.names import (
+    NameResolver, description_key, display_interface, interface_key, usable_port,
+)
 
 LLDP_CAPTURE = "lldp"
+INTERFACES_CAPTURE = "interfaces"
 
 # Captures that give the viewer's node dialog its lazy tabs.
 _ARTIFACT_TABS = {
@@ -58,6 +66,7 @@ class Link:
     state: str
     managed_b: bool = True
     detail: str = ""
+    far_known: bool = True   # False: b_if is what b advertised, not a port of b
 
     @property
     def key(self) -> str:
@@ -111,6 +120,7 @@ class _Claim:
     raw: NeighborClaim
     how: str = ""           # name | short | ip — see NameResolver.resolve_ex
     cross_site: bool = False
+    port_via: str = ""      # "", "port description", "interface description"
 
 
 def build_topology(
@@ -137,6 +147,7 @@ def build_topology(
     lldp_when: Dict[str, Optional[datetime]] = {}
     neighbor_rows: Dict[str, List[dict]] = {}
     unmanaged_names: Dict[str, str] = {}   # lower → first-seen spelling
+    desc_index: Dict[str, Dict[str, Optional[str]]] = {}
 
     for nid, d in by_id.items():
         env, when = reader.parsed(d["site_slug"], d["name"], LLDP_CAPTURE)
@@ -156,17 +167,20 @@ def build_topology(
             else:
                 peer = unmanaged_names.setdefault(c.remote_name.lower(), c.remote_name)
                 managed = False
+            remote, remote_key, via = _remote_port(
+                c, (lambda: _descriptions(desc_index, reader, hit, peer)) if managed else None)
             claims.append(_Claim(
                 src=nid,
                 local=display_interface(c.local_port),
                 local_key=interface_key(c.local_port),
                 peer=peer,
                 peer_managed=managed,
-                remote=display_interface(c.remote_port or c.remote_port_desc),
-                remote_key=interface_key(c.remote_port),
+                remote=display_interface(remote),
+                remote_key=remote_key,
                 raw=c,
                 how=how if managed else "",
                 cross_site=managed and hit.get("site_slug") != d["site_slug"],
+                port_via=via,
             ))
 
     # Index: what does each managed device claim, by its own local port, and
@@ -204,15 +218,24 @@ def build_topology(
             if back is not None:
                 # Use each side's own local port name: it is the
                 # authoritative spelling, the advertised one may not be.
-                link = Link(c.src, c.local, c.peer, back.local, "confirmed")
+                via = c.port_via or back.port_via
+                link = Link(c.src, c.local, c.peer, back.local, "confirmed",
+                            detail=f"far port from {via}" if via else "")
+            elif by_src_peer.get((c.peer, c.src)):
+                link = Link(c.src, c.local, c.peer, c.remote, "one_sided",
+                            far_known=bool(c.remote_key),
+                            detail=f"{c.peer} lists {c.src}, but the advertised ports don't pair"
+                                   + ("" if c.remote_key else f" ({c.peer} advertised '{c.raw.remote_port}')"))
             else:
                 link = Link(c.src, c.local, c.peer, c.remote, "one_sided",
+                            far_known=bool(c.remote_key),
                             detail=f"{c.peer} has no LLDP entry for {c.src}")
         prev = links.get(link.key)
         if prev is None or STATE_RANK[link.state] < STATE_RANK[prev.state]:
             links[link.key] = link
 
-    all_links = sorted(links.values(), key=lambda l: (l.a.lower(), interface_key(l.a_if), l.b.lower()))
+    all_links = sorted(_collapse_unpaired(links.values()),
+                       key=lambda l: (l.a.lower(), interface_key(l.a_if), l.b.lower()))
 
     # ── scope ───────────────────────────────────────────────────────
     hidden_unmanaged = 0
@@ -267,6 +290,93 @@ def build_topology(
         map=topo, links=scoped, as_of=reader.as_of,
         version=reader.resolved_version, stats=stats, missing_lldp=missing,
     )
+
+
+def _descriptions(cache, reader: CaptureReader, device: dict, nid: str) -> Dict[str, Optional[str]]:
+    """description key → interface name on ``device``, from its interfaces
+    capture. A description on more than one physical port maps to None:
+    ambiguous, never used. A Junos logical unit sharing its port's
+    description (xe-0/0/1 and xe-0/0/1.0) is the same port."""
+    if nid in cache:
+        return cache[nid]
+    idx: Dict[str, Optional[str]] = {}
+    keys: Dict[str, str] = {}
+    env, _ = reader.parsed(device["site_slug"], device["name"], INTERFACES_CAPTURE)
+    for rec in records_from_envelope(env):
+        if not isinstance(rec, dict):
+            continue
+        name = str(rec.get("INTERFACE") or "").strip()
+        desc = rec.get("DESCRIPTION")
+        if isinstance(desc, (list, tuple)):
+            desc = " ".join(str(x) for x in desc)
+        dk = description_key(str(desc or ""))
+        if not name or not dk:
+            continue
+        ik = interface_key(name)
+        if dk not in idx:
+            idx[dk], keys[dk] = name, ik
+        elif keys[dk] != ik:
+            idx[dk] = None
+    cache[nid] = idx
+    return idx
+
+
+def _remote_port(c: NeighborClaim, peer_descriptions) -> Tuple[str, str, str]:
+    """(port text to show, interface key, how it was found) for the far end.
+
+    The key is empty when nothing advertised is an interface name: a
+    description or ifIndex is shown but never used to pair ends.
+      1. the advertised port id, if it is an interface name
+      2. the advertised port description, if that is one (SC2's fallback)
+      3. the far end's interface whose description is what was advertised
+         (Junos "Port info"; any port id carrying a description)
+    """
+    if usable_port(c.remote_port):
+        return c.remote_port, interface_key(c.remote_port), ""
+    if usable_port(c.remote_port_desc):
+        return c.remote_port_desc, interface_key(c.remote_port_desc), "port description"
+    if peer_descriptions is not None:
+        idx = peer_descriptions()
+        for text in (c.remote_port, c.remote_port_desc):
+            hit = idx.get(description_key(text)) if text else None
+            if hit:
+                return hit, interface_key(hit), "interface description"
+    return c.remote_port or c.remote_port_desc, "", ""
+
+
+def _collapse_unpaired(links: Iterable[Link]) -> List[Link]:
+    """Draw unpaired parallel links once, not once from each end.
+
+    When two devices list each other on several ports and neither side
+    advertised a usable port id, each end makes its own one-sided links,
+    keyed on the other end's description or ifIndex: the same cables
+    twice. SC2 avoids this by allowing one connection per local port; here
+    the end with more such links is kept (ties: the lower name), and its
+    links say which ports the other end listed.
+    """
+    out: List[Link] = []
+    groups: Dict[Tuple[str, str], List[Link]] = {}
+    for l in links:
+        if l.state == "one_sided" and not l.far_known:
+            groups.setdefault((l.a, l.b), []).append(l)
+        else:
+            out.append(l)
+    done: Set[Tuple[str, str]] = set()
+    for (a, b), mine in groups.items():
+        if (a, b) in done:
+            continue
+        theirs = groups.get((b, a), [])
+        done.update({(a, b), (b, a)})
+        if not theirs:
+            out.extend(mine)
+            continue
+        keep, drop = (mine, theirs) if (len(mine), b.lower()) > (len(theirs), a.lower()) else (theirs, mine)
+        far_ports = ", ".join(sorted((l.a_if for l in drop), key=interface_key))
+        for l in keep:
+            l.detail = (f"{l.b} lists {l.a} on {far_ports}; the advertised port ids "
+                        f"(description/ifIndex) can't say which is which")
+        out.extend(keep)
+    return out
 
 
 def _find_reverse(c: _Claim, by_src_port, by_src_peer) -> Optional[_Claim]:

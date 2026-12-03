@@ -95,6 +95,44 @@ def interface_key(name: str) -> str:
     return s
 
 
+_MAC_CHARS = set("0123456789abcdef")
+
+
+def usable_port(name: str) -> bool:
+    """Does an advertised LLDP port look like an interface name?
+
+    Same rule as SC2 (scng/discovery/snmp/collectors/lldp.py
+    _looks_like_interface): what neighbors put in the port field is often
+    not an interface. Junos "Port info" is the neighbor's Port Description
+    TLV — the far end's interface description ("edge1-01 xe-0/0/1 [ae0]").
+    Junos' default port-id subtype is the ifIndex ("523"). Linux NICs send
+    a MAC. None of these can be matched to the far end's local port name,
+    and keying a link on them gives each end of one cable a different key.
+
+    Rejects spaces and "::" (descriptions), pure numbers (ifIndex), MACs and
+    strings with no letter. Unlike SC2, management ports are kept: an OOB
+    switch in DCIM is cabled to Management1, and that link is real.
+    """
+    s = (name or "").strip()
+    if not s or len(s) > 64:
+        return False
+    if " " in s or "::" in s:
+        return False
+    if s.isdigit() or not any(c.isalpha() for c in s):
+        return False
+    if ":" in s or "-" in s or "." in s:
+        clean = s.replace(":", "").replace("-", "").replace(".", "").lower()
+        if len(clean) == 12 and set(clean) <= _MAC_CHARS:
+            return False
+    return True
+
+
+def description_key(text: str) -> str:
+    """Comparison key for an interface description: case and whitespace
+    runs folded, surrounding quotes dropped."""
+    return " ".join((text or "").strip().strip('"').lower().split())
+
+
 def short_host(name: str) -> str:
     return (name or "").strip().split(".")[0].lower()
 

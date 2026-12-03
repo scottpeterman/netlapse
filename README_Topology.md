@@ -36,12 +36,23 @@ trusted like any other. Duplicate management addresses resolve only within the
 claimer's own site.
 
 Port matching is vendor-agnostic (`Ethernet1` = `Et1`, `GigabitEthernet0/1` =
-`Gi0/1`, `xe-0/0/1.0` = `xe-0/0/1`). When one end advertises its port as
-something other than an interface name (an ifIndex, a description, a MAC), the
-link is still confirmed if the other end's port matches. When neither is
-usable, a pair of devices that list each other exactly once is confirmed as
-that single link. Parallel links with unusable port ids on both ends stay
-one-sided rather than being guessed.
+`Gi0/1`, `xe-0/0/1.0` = `xe-0/0/1`). An advertised port only counts if it looks
+like an interface name; an ifIndex (`523`), a MAC or description text never
+pairs ends. Junos `show lldp neighbors` has no port-id column: its "Port info"
+is the neighbor's port description, usually the far end's interface
+description. Such a port is resolved the way Secure Cartography does (the port
+description, if that is an interface name), then against the far end's own
+interface descriptions from its `interfaces` capture: a description on exactly
+one port names that port, and the edge panel says `far port from interface
+description`. Without an `interfaces` capture for the far end, those links
+can't be paired port-to-port.
+
+When one end's port is unusable, the link is still confirmed if the other
+end's port matches. When neither is usable, a pair of devices that list each
+other exactly once is confirmed as that single link. Parallel links with
+unusable port ids on both ends stay one-sided rather than being guessed, and
+are drawn once (from the end that lists more of them), with the other end's
+ports in the edge panel.
 
 Unmanaged neighbors are off by default. On server-facing TORs they outnumber
 the network by an order of magnitude; turn them on per view when you want them.

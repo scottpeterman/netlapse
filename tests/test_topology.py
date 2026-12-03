@@ -292,6 +292,64 @@ def test_pair_fallback_does_not_guess_parallel_links(storage):
     assert states == {"one_sided"}
 
 
+def _junos_lag_to_eos(storage, with_interfaces):
+    # Junos "Port info" is the Arista port's description; Arista sees the
+    # Junos ifIndex. Two members of one LAG, so the single-pair fallback
+    # can't apply.
+    devices = [dev(1, "eng-mx-01", "lab", "juniper_junos"), dev(2, "eng-agg-01", "lab")]
+    put(storage, "lab", "eng-mx-01", [
+        junos("xe-0/0/1", "eng-agg-01", "eng-mx-01 xe-0/0/1 [ae0]", parent="ae0"),
+        junos("xe-0/0/2", "eng-agg-01", "eng-mx-01 xe-0/0/2 [ae0]", parent="ae0"),
+    ])
+    put(storage, "lab", "eng-agg-01", [eos("Ethernet1", "eng-mx-01", "523"),
+                                       eos("Ethernet2", "eng-mx-01", "524")])
+    if with_interfaces:
+        put(storage, "lab", "eng-agg-01", [
+            {"INTERFACE": "Ethernet1", "DESCRIPTION": "eng-mx-01 xe-0/0/1 [ae0]"},
+            {"INTERFACE": "Ethernet2", "DESCRIPTION": "ENG-MX-01  xe-0/0/2 [ae0]"},
+            {"INTERFACE": "Ethernet3", "DESCRIPTION": ""},
+        ], capture="interfaces")
+    return build_topology(devices, CaptureReader(storage)).links
+
+
+def test_description_port_resolved_from_far_interfaces(storage):
+    links = _junos_lag_to_eos(storage, with_interfaces=True)
+    assert [l.state for l in links] == ["confirmed", "confirmed"]
+    pairs = {frozenset((l.a_if, l.b_if)) for l in links}
+    assert pairs == {frozenset(("Eth1", "xe-0/0/1")), frozenset(("Eth2", "xe-0/0/2"))}
+    assert all(l.detail == "far port from interface description" for l in links)
+
+
+def test_unpaired_parallel_links_drawn_once(storage):
+    # No interfaces capture: can't pair, but each cable is one link, not
+    # one from each end keyed on the other end's description/ifIndex.
+    links = _junos_lag_to_eos(storage, with_interfaces=False)
+    assert len(links) == 2
+    assert {l.state for l in links} == {"one_sided"}
+    assert all("xe-0/0/1, xe-0/0/2" in l.detail or "Eth1, Eth2" in l.detail for l in links)
+
+
+def test_ambiguous_description_not_used(storage):
+    devices = [dev(1, "eng-mx-01", "lab", "juniper_junos"), dev(2, "eng-agg-01", "lab")]
+    put(storage, "lab", "eng-mx-01", [junos("xe-0/0/1", "eng-agg-01", "to mx", parent="ae0"),
+                                      junos("xe-0/0/2", "eng-agg-01", "to mx", parent="ae0")])
+    put(storage, "lab", "eng-agg-01", [eos("Ethernet1", "eng-mx-01", "523"),
+                                       eos("Ethernet2", "eng-mx-01", "524")])
+    put(storage, "lab", "eng-agg-01", [{"INTERFACE": "Ethernet1", "DESCRIPTION": "to mx"},
+                                       {"INTERFACE": "Ethernet2", "DESCRIPTION": "to mx"}],
+        capture="interfaces")
+    links = build_topology(devices, CaptureReader(storage)).links
+    assert len(links) == 2 and {l.state for l in links} == {"one_sided"}
+
+
+def test_usable_port():
+    from netlapse.topology.names import usable_port
+    for ok in ("Ethernet1", "xe-0/0/1.0", "Gi1/0/2", "Management1", "eth0", "et-0/0/0:1"):
+        assert usable_port(ok), ok
+    for bad in ("523", "0", "", "edge1 xe-0/0/1", "a::b", "7c25.86c9.aaaa", "00:25:90:e2:11:38"):
+        assert not usable_port(bad), bad
+
+
 def test_junos_placeholder_parent_is_empty():
     (c,) = normalize_records([junos("ge-0/0/0", "eng-x", "ge-0/0/1", parent="-")])
     assert c.parent_port == ""
