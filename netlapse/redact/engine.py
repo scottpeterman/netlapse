@@ -111,8 +111,15 @@ def _split_ending(line: str) -> Tuple[str, str]:
     return body, line[len(body):]
 
 
-def _head(body: str, words: int = 3) -> str:
-    return " ".join(body.split()[:words])
+def head_of(body: str, rules: "Rules", max_words: int = 8) -> str:
+    """The line up to and including its first sensitive word: enough to see
+    what kind of line it is, never what follows the keyword (the secret)."""
+    m = rules.sensitive.search(body)
+    cut = body[: m.end()] if m else body
+    words = cut.split()
+    if not m:
+        words = words[:3]
+    return " ".join(words[:max_words]) + " …"
 
 
 def _value_spans(body: str, rules: List[Rule]) -> List[Tuple[int, int, str]]:
@@ -168,7 +175,7 @@ def scrub(text: str, platform: Optional[str], mode: str, key: bytes,
             out.append(new + ending)
             continue
         if mode == "precise" and rules.is_sensitive(body):
-            result.leaks.append(Leak(n, _head(body)))
+            result.leaks.append(Leak(n, head_of(body, rules)))
         out.append(line)
 
     result.text = "".join(out)

@@ -22,7 +22,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Tuple
 
-from netlapse.redact.engine import ScrubError, load_rules, restore, scrub
+from netlapse.redact.engine import ScrubError, head_of, load_rules, restore, scrub
+
+
+_NUM = __import__("re").compile(r"\b(?:\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?|[0-9a-f:]*:[0-9a-f:]+(?:/\d+)?|\d+)\b", __import__("re").I)
+
+
+def _kind(shown: str) -> str:
+    """Group lines that differ only by addresses or numbers."""
+    return _NUM.sub("N", shown)
 
 
 def _guess_platform(text: str) -> str:
@@ -56,6 +64,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--rules", help="secrets.yaml to use instead of the shipped one")
     ap.add_argument("--history", action="store_true", help="include _history versions")
     ap.add_argument("--show-lines", action="store_true", help="print flagged lines whole (may print secrets)")
+    ap.add_argument("--summary", action="store_true",
+                    help="no per-device lines: group leak/aggr lines by kind with counts")
     args = ap.parse_args(argv)
 
     data = Path(args.data).expanduser()
@@ -69,6 +79,7 @@ def main(argv: Optional[list] = None) -> int:
     totals: Counter = Counter()
     rule_hits: Counter = Counter()
     failures = []
+    kinds: Dict[str, Counter] = {"leak": Counter(), "aggr": Counter()}
     print(f"{'device':40} {'family':9} {'values':>6} {'aggr':>5} {'leaks':>5}  restore")
     for site, dev, path in _configs(data, args.history):
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
@@ -84,7 +95,8 @@ def main(argv: Optional[list] = None) -> int:
             continue
         totals.update(configs=1, values=p.value_tokens, aggr=a.line_tokens, leaks=len(p.leaks))
         rule_hits.update(p.rule_hits)
-        print(f"{name:40} {p.family:9} {p.value_tokens:>6} {a.line_tokens:>5} {len(p.leaks):>5}  {'ok' if ok else 'MISMATCH'}")
+        if not args.summary:
+            print(f"{name:40} {p.family:9} {p.value_tokens:>6} {a.line_tokens:>5} {len(p.leaks):>5}  {'ok' if ok else 'MISMATCH'}")
         if not ok:
             failures.append((name, "restore mismatch"))
 
@@ -95,20 +107,29 @@ def main(argv: Optional[list] = None) -> int:
         p_lines, a_lines = p.text.splitlines(), a.text.splitlines()
         leak_nos = {l.line_no for l in p.leaks}
         for l in p.leaks:
-            shown = lines[l.line_no - 1].strip() if args.show_lines else l.head + " …"
-            print(f"    leak  {l.line_no:>5}: {shown}")
+            shown = lines[l.line_no - 1].strip() if args.show_lines else l.head
+            kinds["leak"][(p.family, _kind(shown))] += 1
+            if not args.summary:
+                print(f"    leak  {l.line_no:>5}: {shown}")
         for n, (orig, pl, al) in enumerate(zip(lines, p_lines, a_lines), 1):
             if n in leak_nos or "<<nl:l:" not in al or pl != orig:
                 continue
-            words = orig.split()
-            shown = orig.strip() if args.show_lines else " ".join(words[:3]) + " …"
-            print(f"    aggr  {n:>5}: {shown}")
+            shown = orig.strip() if args.show_lines else head_of(orig, rules)
+            kinds["aggr"][(p.family, _kind(shown))] += 1
+            if not args.summary:
+                print(f"    aggr  {n:>5}: {shown}")
 
     print()
     print(f"configs {totals['configs']}  values tokenized {totals['values']}  "
           f"aggressive lines {totals['aggr']}  leaks {totals['leaks']}  failures {len(failures)}")
     if rule_hits:
         print("rule hits: " + ", ".join(f"{k} {v}" for k, v in rule_hits.most_common()))
+    if args.summary:
+        for what in ("leak", "aggr"):
+            if kinds[what]:
+                print(f"\n{what} lines by kind (count, family, line up to its sensitive word):")
+                for (fam, kind), c in kinds[what].most_common():
+                    print(f"  {c:>5}  {fam:9} {kind}")
     return 1 if failures else 0
 
 
