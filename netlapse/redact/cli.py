@@ -8,6 +8,8 @@ Restore vault CLI.
     python -m netlapse.redact.cli restore --config /tmp/sealtest/config.redacted.txt --sealed /tmp/sealtest/config.sealed.json --out /tmp/sealtest/config.restored.txt
     python -m netlapse.redact.cli restore-stored --site iad1 --device edge01.iad1 --out /tmp/edge01.cfg
     python -m netlapse.redact.cli restore-stored --site iad1 --device edge01.iad1 --version 20261204T150000Z --out /tmp/edge01.cfg
+    python -m netlapse.redact.cli migrate              (dry run: what would be scrubbed)
+    python -m netlapse.redact.cli migrate --apply      (netlapse stopped; restore passphrase prompted)
 
 Keys live in --dir (default ~/.netlapse/restore): restore_public.pem, which
 netlapse needs to seal, and restore_private.pem, encrypted under the restore
@@ -147,6 +149,74 @@ def cmd_restore_stored(args) -> int:
     return 0
 
 
+def _netlapse_config() -> dict:
+    import yaml
+    path = Path(os.environ.get("NETLAPSE_CONFIG", "~/.netlapse/config.yaml")).expanduser()
+    if not path.exists():
+        return {}
+    return yaml.safe_load(path.read_text()) or {}
+
+
+def cmd_migrate(args) -> int:
+    import time
+    from netlapse.backup import daemon_running
+    from netlapse.redact.guard import SecretsGuard, load_token_key, platform_lookup
+    from netlapse.redact.migrate import migrate, versions
+
+    cfg = _netlapse_config()
+    data = Path(args.data or (cfg.get("storage") or {}).get("path") or "~/.netlapse/data").expanduser()
+    if (data / ".git").exists():
+        raise SealError("git backend: plaintext is in commit history, which migrate does not rewrite. "
+                        "Scrub a fresh repo from migrated files instead (not automated yet).")
+    secrets_cfg = dict(cfg.get("secrets") or {})
+    if args.mode:
+        secrets_cfg["mode"] = args.mode
+    db_path = Path(args.db or cfg.get("dcim_db") or "~/.netlapse/netlapse.db").expanduser()
+    from netlapse.dcim.db_schema import NetlapseDB
+    guard = SecretsGuard(secrets_cfg, platform_lookup(NetlapseDB(db_path)))
+    if not guard.enabled:
+        raise SealError("secrets mode is off in config.yaml; set secrets.mode or pass --mode")
+    public = load_public(guard.public_key_path)
+    private = None
+    if args.apply:
+        cfg_dir = Path(os.environ.get("NETLAPSE_CONFIG", "~/.netlapse/config.yaml")).expanduser().parent
+        if daemon_running(cfg_dir, cfg.get("listen")):
+            raise SealError("netlapse is running: stop it before --apply (a collection could write "
+                            "the same files mid-migration)")
+        key_path = Path(args.key).expanduser() if args.key else KeyPaths.in_dir(guard.public_key_path.parent).private
+        private = load_private(key_path, _passphrase(args, "restore passphrase: "))
+
+    total = sum(1 for _ in versions(data, args.capture, args.site, args.device))
+    print(f"{'APPLY' if args.apply else 'DRY RUN'}: {total} {args.capture} versions under {data}, "
+          f"mode {guard.mode}{f' (overrides {guard.overrides})' if guard.overrides else ''}, "
+          f"sealed to {key_id(public)}")
+    t0, seen = time.monotonic(), [0]
+
+    def progress(v, status):
+        seen[0] += 1
+        if args.verbose or status.startswith("FAILED"):
+            print(f"  {v.site}/{v.device} {v.label}: {status}")
+        if seen[0] % 250 == 0 or seen[0] == total:
+            el = time.monotonic() - t0
+            eta = el / seen[0] * (total - seen[0])
+            print(f"  {seen[0]}/{total} versions  {el:.0f}s elapsed  ~{eta:.0f}s left", flush=True)
+
+    rep = migrate(data, mode_for=guard.mode_for, platform_for=guard.platform_for, rules=guard.rules,
+                  token_key=load_token_key(guard.token_key_path), public=public, private=private,
+                  apply=args.apply, capture=args.capture, site=args.site, device=args.device,
+                  progress=progress)
+    verb = "scrubbed" if args.apply else "would scrub"
+    print(f"\n{rep.scanned} versions: {verb} {rep.scrubbed} on {len(rep.devices)} devices, "
+          f"already scrubbed {rep.already}, no secrets {rep.clean}, mode off {rep.off}, "
+          f"failed {len(rep.failed)}, sensitive lines left {rep.leaks}")
+    for name, why in rep.failed:
+        print(f"  FAILED {name}: {why}")
+    if not args.apply and rep.scrubbed:
+        print("Nothing was written. --apply (netlapse stopped) verifies each version against the "
+              "restore key and rewrites it.")
+    return 1 if rep.failed else 0
+
+
 def cmd_restore(args) -> int:
     key_path = Path(args.key).expanduser() if args.key else KeyPaths.in_dir(Path(args.dir)).private
     redacted = Path(args.config).expanduser().read_text(encoding="utf-8", errors="surrogateescape")
@@ -203,6 +273,20 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True, help="where to write the restored config (mode 600)")
     p.add_argument("--passphrase-env")
     p.set_defaults(fn=cmd_restore_stored)
+
+    p = sub.add_parser("migrate", help="scrub configs already in storage (dry run unless --apply)")
+    p.add_argument("--data", help="storage path (default: config.yaml storage.path)")
+    p.add_argument("--db", help="netlapse.db (default: config.yaml dcim_db)")
+    p.add_argument("--mode", choices=[m for m in MODES if m != "off"],
+                   help="override secrets.mode from config.yaml")
+    p.add_argument("--capture", default="config")
+    p.add_argument("--site")
+    p.add_argument("--device")
+    p.add_argument("--apply", action="store_true", help="rewrite files (netlapse must be stopped)")
+    p.add_argument("--key", help=f"private key file (default <public key dir>/{PRIVATE_NAME})")
+    p.add_argument("--passphrase-env")
+    p.add_argument("--verbose", action="store_true", help="one line per version")
+    p.set_defaults(fn=cmd_migrate)
 
     args = ap.parse_args(argv)
     try:
