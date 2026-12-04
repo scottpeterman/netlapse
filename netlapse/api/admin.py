@@ -435,6 +435,25 @@ def bulk_assign_credential(request: Request, body: BulkAssign):
 # Template Lab
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _templates_conn(db_path: str) -> sqlite3.Connection:
+    """Open the template DB with every row addressable by id.
+
+    The shipped tfsm_templates.db declares ``id INT``, not ``INTEGER
+    PRIMARY KEY``, so SQLite never fills it: a row inserted without an id
+    (New Template, or any script) gets NULL, and the Template Browser can
+    neither open nor edit it ("template_id: NaN"). Give such rows ids above
+    the current maximum; rowid keeps them distinct.
+    """
+    conn = sqlite3.connect(db_path)
+    if conn.execute("SELECT 1 FROM templates WHERE id IS NULL LIMIT 1").fetchone():
+        conn.execute(
+            "UPDATE templates SET id = (SELECT COALESCE(MAX(id), 0) FROM templates) + rowid "
+            "WHERE id IS NULL"
+        )
+        conn.commit()
+    return conn
+
+
 @router.get("/templates")
 def list_templates(
     request: Request,
@@ -454,7 +473,7 @@ def list_templates(
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         query = "SELECT id, cli_command FROM templates WHERE 1=1"
@@ -500,7 +519,7 @@ def list_template_platforms(request: Request):
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     try:
         rows = conn.execute(
             "SELECT DISTINCT cli_command FROM templates "
@@ -535,7 +554,7 @@ def get_template(request: Request, template_id: int):
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
@@ -568,7 +587,7 @@ def update_template(
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     try:
         fields = []
         params = []
@@ -586,11 +605,16 @@ def update_template(
             )
 
         params.append(template_id)
-        conn.execute(
+        cursor = conn.execute(
             f"UPDATE templates SET {', '.join(fields)} WHERE id = ?",
             params,
         )
         conn.commit()
+        if cursor.rowcount == 0:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "Template not found"},
+            )
         return {"updated": True, "id": template_id}
     finally:
         conn.close()
@@ -611,15 +635,27 @@ def create_template(request: Request, body: TemplateCreate):
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     try:
-        cursor = conn.execute(
-            "INSERT INTO templates (cli_command, textfsm_content) "
-            "VALUES (?, ?)",
-            (body.cli_command, body.textfsm_content),
+        # No UNIQUE constraint in the shipped schema, so check by hand.
+        if conn.execute(
+            "SELECT 1 FROM templates WHERE cli_command = ?", (body.cli_command,)
+        ).fetchone():
+            return JSONResponse(
+                status_code=409,
+                content={"error": f"Duplicate template: {body.cli_command}"},
+            )
+        # id is a plain INT column: assign it, SQLite won't.
+        new_id = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM templates"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO templates (id, cli_command, textfsm_content) "
+            "VALUES (?, ?, ?)",
+            (new_id, body.cli_command, body.textfsm_content),
         )
         conn.commit()
-        return {"id": cursor.lastrowid, "cli_command": body.cli_command}
+        return {"id": new_id, "cli_command": body.cli_command}
     except sqlite3.IntegrityError as e:
         return JSONResponse(
             status_code=409,
@@ -639,7 +675,7 @@ def delete_template(request: Request, template_id: int):
             content={"error": "Template database not found"},
         )
 
-    conn = sqlite3.connect(db_path)
+    conn = _templates_conn(db_path)
     try:
         cursor = conn.execute(
             "DELETE FROM templates WHERE id = ?", (template_id,)
