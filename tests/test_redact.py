@@ -44,6 +44,7 @@ router bgp 65001
    neighbor 10.0.0.1 password plainSEKRET
 !
 ntp authentication-key 1 md5 7 ntpSEKRET
+service unsupported-transceiver CORP licSEKRET
 !
 service password-encryption
 !
@@ -65,6 +66,7 @@ set snmp v3 usm local-engine user nms authentication-sha authentication-key "$9$
 set protocols bgp group TRANSIT neighbor 64.4.242.190 authentication-key "$9$bgpSEKRETxyz"
 set protocols ospf area 0.0.0.0 interface ae0.0 authentication md5 1 key "$9$ospfSEKRET"
 set policy-options community KENTIK members 6169:100
+set system archival configuration archive-sites "scp://backup:scpSEKRET@10.4.4.4/configs"
 set policy-options policy-statement announce_kentik term 1 then community add KENTIK
 """
 
@@ -90,6 +92,31 @@ snmp-server community roSEKRET RO
 !
 line vty 0 4
  password 7 vtySEKRET
+line con 0
+ password plainvtySEKRET
+!
+crypto isakmp key 6 ikeSEKRET address 0.0.0.0
+crypto keyring KR
+ pre-shared-key address 10.2.2.2 key ringSEKRET
+crypto ikev2 keyring KR2
+ peer P
+  pre-shared-key local 6 ikev2SEKRET
+!
+interface Vlan10
+ vrrp 1 authentication text vrrpSEKRET
+ standby 1 authentication hsrpSEKRET
+ standby 2 authentication md5 key-string 7 hsrpmd5SEKRET
+interface Serial0
+ ppp chap password 7 chapSEKRET
+router isis
+ domain-password isisSEKRET
+!
+aaa server radius dynamic-author
+ client 10.3.3.3 server-key 7 dynSEKRET
+dot11 ssid CORP
+ wpa-psk ascii 7 wpaSEKRET
+archive
+ path ftp://backup:ftpSEKRET@10.4.4.4/core1
 !
 end
 """
@@ -99,6 +126,9 @@ hostname nx1
 username admin password 5 $5$adminSEKRET$hash role network-admin
 snmp-server user nms network-admin auth sha 0xnxauthSEKRET priv aes-128 0xnxprivSEKRET localizedkey
 snmp-server community roSEKRET group network-operator
+snmp-server host 10.9.9.9 traps version 2c hostSEKRET udp-port 162
+snmp-server host 10.9.9.9 use-vrf management
+snmp-server mib community-map mapSEKRET context ctx1
 """
 
 CASES = [("arista_eos", EOS), ("juniper_junos", JUNOS), ("cisco_ios", IOS), ("cisco_nxos", NXOS)]
@@ -132,6 +162,13 @@ def test_precise_keeps_context_around_secret():
                for l in lines)
 
 
+def test_nxos_snmp_host_keyword_not_taken_as_community():
+    r = scrub(NXOS, "cisco_nxos", "precise", KEY, RULES)
+    assert "snmp-server host 10.9.9.9 use-vrf management" in r.text.splitlines()
+    assert any(l.startswith("snmp-server host 10.9.9.9 traps version 2c <<nl:s:") and l.endswith(" udp-port 162")
+               for l in r.text.splitlines())
+
+
 def test_not_secret_lines_untouched_in_aggressive():
     r = scrub(EOS + JUNOS, "arista_eos", "aggressive", KEY, RULES)
     for keep in ("service password-encryption", "   neighbor SPINE send-community extended",
@@ -162,7 +199,7 @@ def test_tokens_stable_and_rotation_visible():
 
 
 def test_leak_check_reports_unknown_secret_without_echoing_it():
-    text = EOS + "crypto isakmp key 6 ikeSEKRET address 0.0.0.0\n"
+    text = EOS + "aaa group server shared-secret vendorSEKRET\n"
     r = scrub(text, "arista_eos", "precise", KEY, RULES)
     assert len(r.leaks) == 1
     assert "SEKRET" not in r.leaks[0].head
