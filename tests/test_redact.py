@@ -230,6 +230,13 @@ def test_junos_bgp_communities_are_not_leaks():
     assert a.text.splitlines()[:8] == JUNOS_POLICY.splitlines()[:8]
 
 
+def test_bare_unsupported_transceiver_is_not_a_leak():
+    r = scrub("service unsupported-transceiver\nservice unsupported-transceiver CORP licSEKRET\n",
+              "arista_eos", "precise", KEY, RULES)
+    assert r.leaks == [] and r.value_tokens == 1 and "SEKRET" not in r.text
+    assert r.text.startswith("service unsupported-transceiver\n")
+
+
 def test_crlf_and_no_trailing_newline():
     text = EOS.replace("\n", "\r\n").rstrip("\r\n")
     for mode in ("precise", "aggressive"):
