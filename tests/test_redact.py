@@ -207,6 +207,29 @@ def test_leak_check_reports_unknown_secret_without_echoing_it():
     assert "SEKRET" not in scrub(text, "arista_eos", "aggressive", KEY, RULES).text
 
 
+JUNOS_POLICY = """set policy-options prefix-list snmp-community 10.0.0.0/8
+set firewall family inet filter control_plane_v4 term accept-snmp from prefix-list snmp-community
+set policy-options policy-statement INTO-IBGP-UNIFIED term EXPLICIT-LEAK-COMMUNITY from community LEAK
+set policy-options policy-statement ipfabric-in term 10 from community DRT-VIPS
+set routing-options aggregate route 10.0.0.0/8 community 6169:35001
+set routing-options rib inet6.0 static route ::/0 community 6169:100
+set security authentication-key-chains key-chain BFD key 0 key-name bfdkey
+set security authentication-key-chains key-chain BFD key 0 start-time "2026-1-1.00:00:00 +0000"
+set security authentication-key-chains key-chain BFD key 0 secret "$9$chainSEKRET"
+set snmp community roSEKRET authorization read-only
+"""
+
+
+def test_junos_bgp_communities_are_not_leaks():
+    r = scrub(JUNOS_POLICY, "juniper_junos", "precise", KEY, RULES)
+    assert r.leaks == []
+    assert "SEKRET" not in r.text
+    assert r.value_tokens == 2
+    a = scrub(JUNOS_POLICY, "juniper_junos", "aggressive", KEY, RULES)
+    assert "SEKRET" not in a.text
+    assert a.text.splitlines()[:8] == JUNOS_POLICY.splitlines()[:8]
+
+
 def test_crlf_and_no_trailing_newline():
     text = EOS.replace("\n", "\r\n").rstrip("\r\n")
     for mode in ("precise", "aggressive"):
