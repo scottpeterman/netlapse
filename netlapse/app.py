@@ -370,6 +370,20 @@ async def lifespan(app: FastAPI):
     # ── Initialize storage backend ───────────────────────────────────
     storage = create_backend(config)
     storage.initialize()
+
+    # Config secrets: scrub + seal at write time (netlapse.redact). Off by
+    # default; when on, every storage write passes through the guard.
+    from netlapse.redact.guard import GuardedStorage, SecretsGuard, platform_lookup
+    secrets_guard = SecretsGuard(config.get("secrets"), platform_lookup(app.state.db))
+    if secrets_guard.enabled:
+        problem = secrets_guard.check()
+        if problem:
+            logger.error("Config secrets: %s — config captures will NOT be stored until fixed", problem)
+        else:
+            logger.info("Config secrets: mode=%s%s, sealed to %s", secrets_guard.mode,
+                        f" (overrides {secrets_guard.overrides})" if secrets_guard.overrides else "",
+                        secrets_guard.public_key_path)
+        storage = GuardedStorage(storage, secrets_guard)
     app.state.storage = storage
     logger.info(
         "Storage backend: %s at %s",

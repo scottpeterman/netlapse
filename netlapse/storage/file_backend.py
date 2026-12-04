@@ -184,6 +184,16 @@ class FileBackend(StorageBackend):
         # Rotate existing to history
         self._rotate_to_history(device_dir, snapshot.capture_type)
 
+        # Sealed secrets first: a scrubbed raw file never lands without the
+        # envelope that restores it. A snapshot stored as collected removes
+        # any envelope left from an earlier scrubbed version (it went to
+        # _history with that version).
+        sealed_path = device_dir / self._sealed_filename(snapshot.capture_type)
+        if snapshot.sealed is not None:
+            _atomic_write_text(sealed_path, snapshot.sealed)
+        elif sealed_path.exists():
+            sealed_path.unlink()
+
         # Write new current
         _atomic_write_text(raw_path, snapshot.raw_text)
         logger.debug("Wrote %s (%d bytes)", raw_path, len(snapshot.raw_text))
@@ -901,16 +911,24 @@ class FileBackend(StorageBackend):
             history_parsed = history_dir / f"{capture_type}.{ts}.json"
             shutil.copy2(str(parsed_path), str(history_parsed))
 
+        # Sealed secrets travel with their raw version (same timestamp)
+        sealed_path = device_dir / self._sealed_filename(capture_type)
+        if sealed_path.exists():
+            shutil.copy2(str(sealed_path), str(history_dir / f"{capture_type}.{ts}.sealed"))
+
     def _prune_history(self, device_dir: Path, capture_type: str) -> None:
         """Remove oldest history files when over max_versions."""
         history_dir = device_dir / "_history"
         if not history_dir.exists():
             return
 
-        # Find all history files for this capture type
+        # Find all history files for this capture type. .sealed files are not
+        # counted (retention is unchanged by scrubbing) and go only with
+        # their .txt, so a kept version never loses its envelope.
         prefix = f"{capture_type}."
+        entries = [f for f in history_dir.iterdir() if f.name.startswith(prefix)]
         history_files = sorted(
-            [f for f in history_dir.iterdir() if f.name.startswith(prefix)],
+            [f for f in entries if f.suffix != ".sealed"],
             key=lambda f: f.name,
             reverse=True,
         )
@@ -922,6 +940,10 @@ class FileBackend(StorageBackend):
             for old_file in history_files[max_files:]:
                 old_file.unlink()
                 logger.debug("Pruned old history: %s", old_file)
+        for sealed in (f for f in entries if f.suffix == ".sealed"):
+            if not sealed.with_suffix(".txt").exists():
+                sealed.unlink()
+                logger.debug("Pruned old history: %s", sealed)
 
     @staticmethod
     def _timestamp_str(dt: Optional[datetime] = None) -> str:

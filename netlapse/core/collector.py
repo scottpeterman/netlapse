@@ -389,6 +389,25 @@ def _load_fallback_order(db_arg: Optional[str] = None) -> List[str]:
     return [str(n) for n in order]
 
 
+def _load_config_section(name: str) -> Dict[str, Any]:
+    """One top-level section of config.yaml for the CLI path ({} if absent)."""
+    import os
+    import yaml
+    from pathlib import Path
+
+    config_path = Path(
+        os.environ.get("NETLAPSE_CONFIG", "~/.netlapse/config.yaml")
+    ).expanduser()
+    if not config_path.exists():
+        return {}
+    try:
+        with open(config_path) as f:
+            return (yaml.safe_load(f) or {}).get(name) or {}
+    except Exception as e:
+        logger.warning("Could not read config %s for %s: %s", config_path, name, e)
+        return {}
+
+
 def _load_proxy_config(db_arg: Optional[str] = None) -> Dict[str, Any]:
     """
     Read top-level jump_hosts/proxy_rules from config.yaml for the CLI path.
@@ -539,13 +558,18 @@ def cli_collect(args: list) -> int:
         return 1
 
     # ── Initialize storage ───────────────────────────────────────────
-    if opts.storage == "git":
-        from netlapse.storage.git_backend import GitStorageBackend
-        storage = GitStorageBackend()
-    else:
-        from netlapse.storage import create_backend
-        storage = create_backend({"storage": {"backend": opts.storage}})
-        storage.initialize()
+    from netlapse.storage import create_backend
+    storage = create_backend({"storage": {"backend": opts.storage}})
+    storage.initialize()
+
+    # Config secrets: same scrub + seal as the daemon (netlapse.redact)
+    from netlapse.redact.guard import GuardedStorage, SecretsGuard, platform_lookup
+    secrets_guard = SecretsGuard(_load_config_section("secrets"), platform_lookup(db))
+    if secrets_guard.enabled:
+        problem = secrets_guard.check()
+        if problem:
+            print(f"Config secrets: {problem} — config captures will NOT be stored")
+        storage = GuardedStorage(storage, secrets_guard)
 
     # ── Progress callback ────────────────────────────────────────────
     def on_progress(device_name: str, status: str):

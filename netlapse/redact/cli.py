@@ -6,6 +6,8 @@ Restore vault CLI.
     python -m netlapse.redact.cli passwd
     python -m netlapse.redact.cli seal-file --config ~/.netlapse/data/iad1/edge01.iad1/config.txt --platform juniper_junos --out-dir /tmp/sealtest
     python -m netlapse.redact.cli restore --config /tmp/sealtest/config.redacted.txt --sealed /tmp/sealtest/config.sealed.json --out /tmp/sealtest/config.restored.txt
+    python -m netlapse.redact.cli restore-stored --site iad1 --device edge01.iad1 --out /tmp/edge01.cfg
+    python -m netlapse.redact.cli restore-stored --site iad1 --device edge01.iad1 --version 20261204T150000Z --out /tmp/edge01.cfg
 
 Keys live in --dir (default ~/.netlapse/restore): restore_public.pem, which
 netlapse needs to seal, and restore_private.pem, encrypted under the restore
@@ -98,6 +100,53 @@ def cmd_seal_file(args) -> int:
     return 0
 
 
+def _stored_pair(data: Path, site: str, device: str, capture: str, version):
+    """(scrubbed text, envelope or None) for the current or a past version.
+    File backend: version is a _history timestamp. Git backend: a commit."""
+    ddir = data / site / device
+    if not ddir.is_dir():
+        raise SealError(f"no stored device {site}/{device} under {data}")
+    if (data / ".git").exists() and version:
+        import subprocess
+        rel = f"{site}/{device}/{capture}"
+        def show(ext):
+            r = subprocess.run(["git", "-C", str(data), "show", f"{version}:{rel}.{ext}"],
+                               capture_output=True)
+            return r.stdout.decode("utf-8", "surrogateescape") if r.returncode == 0 else None
+        text = show("txt")
+        if text is None:
+            raise SealError(f"{rel}.txt not in commit {version}")
+        sealed = show("sealed")
+    else:
+        base = ddir / "_history" / f"{capture}.{version}" if version else ddir / capture
+        txt, sl = Path(f"{base}.txt"), Path(f"{base}.sealed")
+        if not txt.exists():
+            raise SealError(f"no {txt}")
+        text = txt.read_text(encoding="utf-8", errors="surrogateescape")
+        sealed = sl.read_text() if sl.exists() else None
+    return text, (json.loads(sealed) if sealed else None)
+
+
+def cmd_restore_stored(args) -> int:
+    data = Path(args.data).expanduser()
+    text, envelope = _stored_pair(data, args.site, args.device, args.capture, args.version)
+    if envelope is None:
+        if "<<nl:" in text:
+            raise SealError("config has tokens but no sealed secrets beside it")
+        _write_private(Path(args.out).expanduser(), text)
+        print(f"{args.out}: this version was stored as collected (not scrubbed); written as is")
+        return 0
+    key_path = Path(args.key).expanduser() if args.key else KeyPaths.in_dir(Path(args.dir)).private
+    private = load_private(key_path, _passphrase(args, "restore passphrase: "))
+    expect = {"site": args.site, "device": args.device, "capture_type": args.capture,
+              "raw_sha256": envelope.get("ctx", {}).get("raw_sha256")}
+    restored = restore_config(text, envelope, private, expect_ctx=expect)
+    _write_private(Path(args.out).expanduser(), restored)
+    print(f"restored {args.site}/{args.device} {args.version or 'current'} -> {args.out}"
+          f"  ({envelope.get('mode', '?')} mode, hash verified)")
+    return 0
+
+
 def cmd_restore(args) -> int:
     key_path = Path(args.key).expanduser() if args.key else KeyPaths.in_dir(Path(args.dir)).private
     redacted = Path(args.config).expanduser().read_text(encoding="utf-8", errors="surrogateescape")
@@ -144,11 +193,25 @@ def main(argv=None) -> int:
     p.add_argument("--passphrase-env")
     p.set_defaults(fn=cmd_restore)
 
+    p = sub.add_parser("restore-stored", help="restore a config from netlapse storage")
+    p.add_argument("--data", default="~/.netlapse/data", help="storage path (config storage.path)")
+    p.add_argument("--site", required=True)
+    p.add_argument("--device", required=True)
+    p.add_argument("--capture", default="config")
+    p.add_argument("--version", help="_history timestamp (file backend) or commit (git); default current")
+    p.add_argument("--key", help=f"private key file (default <dir>/{PRIVATE_NAME})")
+    p.add_argument("--out", required=True, help="where to write the restored config (mode 600)")
+    p.add_argument("--passphrase-env")
+    p.set_defaults(fn=cmd_restore_stored)
+
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
     except SealError as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, IsADirectoryError, PermissionError) as e:
+        print(f"error: {e.strerror}: {e.filename}", file=sys.stderr)
         return 2
 
 
