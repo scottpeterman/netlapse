@@ -90,9 +90,11 @@ def _cli_backup(args: list) -> int:
     netlapse backup list
 
     Safe while the daemon runs (SQLite files are copied with the online
-    backup API). Default is state only: config, definitions, netlapse.db,
-    vault.db, tfsm_templates.db. --data current adds current snapshots;
-    --data all adds _history (or the git repo).
+    backup API). Default is settings only: config.yaml, definitions,
+    netlapse.db, vault.db, tfsm_templates.db, restore public key — NO device
+    configs. --data configs adds every device config version (current and
+    history, with sealed secrets) and nothing else; --data current adds the
+    current files of every capture; --data all adds _history (or the git repo).
     """
     import argparse
     from netlapse.backup import (
@@ -119,7 +121,8 @@ def _cli_backup(args: list) -> int:
 
     ap = argparse.ArgumentParser(prog="netlapse backup")
     ap.add_argument("--data", choices=DATA_SCOPES, default="none",
-                    help="include collected snapshots (default: none)")
+                    help="collected data to include: none (settings only, no device configs), "
+                         "configs (device configs + history), current, all (default: none)")
     ap.add_argument("--label", help="short tag added to the file name")
     ap.add_argument("--out", help=f"output directory (default: {paths.backups_dir})")
     ns = ap.parse_args(args)
@@ -136,7 +139,14 @@ def _cli_backup(args: list) -> int:
     print(f"  databases:   " + ", ".join(
         k for k in ("netlapse.db", "vault.db", "tfsm_templates.db") if m["components"].get(k)))
     if ns.data != "none":
-        print(f"  data:        {m['data']['files']} files, {_human(m['data']['bytes'])} uncompressed")
+        print(f"  data:        {m['data']['files']} files, {_human(m['data']['bytes'])} uncompressed"
+              + (f", {m['data']['sealed']} sealed" if m['data'].get('sealed') else ""))
+    else:
+        print("  data:        NONE — this archive has no device configs (--data configs adds them)")
+    sec = m["components"].get("secrets") or {}
+    if sec.get("mode") not in (None, "off"):
+        print(f"  secrets:     scrubbed ({sec['mode']}), restore key {sec.get('restore_key_id')}"
+              " — its private key is NOT in this archive; keep it offline")
     print("  Contains the vault (encrypted) and user password hashes — store it accordingly.")
     return 0
 
@@ -219,9 +229,11 @@ def _cli_restore(args: list) -> int:
 
     print(f"Archive:  {archive.name}")
     print(f"  created {m.get('created_at')} on {m.get('host')}, netlapse v{m.get('netlapse_version')}")
-    print(f"  data scope: {m.get('data_scope')}"
-          + ("  (current data directory will be REPLACED)" if m.get("data_scope") != "none"
-             else "  (data directory left as-is)"))
+    scope = m.get("data_scope")
+    print(f"  data scope: {scope}" + {
+        "none": "  (no device configs: data directory left as-is)",
+        "configs": "  (device config files REPLACED; other captures left as-is)",
+    }.get(scope, "  (current data directory will be REPLACED)"))
     print("  Replaces config.yaml, definitions, netlapse.db (incl. users), vault.db"
           + (", tfsm_templates.db" if m.get("components", {}).get("tfsm_templates.db") else "")
           + ". A pre-restore backup of current state is taken first.")
