@@ -18,6 +18,8 @@ Network state, time-lapsed. An Oxidized replacement that collects *any* CLI outp
 [Parsing](#parsing-and-the-template-lab) ·
 [LibreNMS](#librenms-and-oxidized-compatibility) ·
 [Claude (MCP)](#claude-access-via-mcp) ·
+[Backup](#backup-and-restore) ·
+[Config Secrets](#config-secrets) ·
 [Quick Start](#quick-start) ·
 [Data-Driven Collection](#data-driven-collection) ·
 [Authentication](#authentication) ·
@@ -145,7 +147,11 @@ The limits are enforced on the token as well as in the tools: `python -m netlaps
 
 ## Backup and Restore
 
-Settings → **Backup & Restore** snapshots the deployed state — `config.yaml`, the definition files, the DCIM database (devices, jobs, history, users), the credential vault (still encrypted), and optionally the capture data — into a downloadable archive, and stages a restore from one. The same is available from the CLI (`netlapse backup`, `netlapse backup list`, `netlapse restore ARCHIVE`); a restore is applied immediately if the daemon is stopped, otherwise on its next start.
+Settings → **Backup & Restore** archives netlapse's settings — `config.yaml`, the definition files, the DCIM database (devices, jobs, history, users), the credential vault (still encrypted), templates — together with the collected data you choose: device configs and their history (the default), every capture, or none. Each archive says what it holds, and a staged restore lists what it will replace before you restart. The same is available from the CLI (`netlapse backup --data configs`, `netlapse backup list`, `netlapse restore ARCHIVE`); a restore is applied immediately if the daemon is stopped, otherwise on its next start. Detail: [README_Backup.md](README_Backup.md).
+
+## Config Secrets
+
+Configs can be stored with their secrets replaced by tokens (`<<nl:s:1cccaa2e7771f0db>>`) and the secrets sealed to a restore key whose private half stays offline. Stored configs stay readable, diffable and searchable, a rotated secret shows as a one-line change, and any version restores byte for byte with the key and its passphrase. Off by default; `secrets.mode: precise` turns it on, and `python -m netlapse.redact.cli migrate --apply` scrubs what is already stored. Detail: [README_Secrets.md](README_Secrets.md).
 
 ## Quick Start
 

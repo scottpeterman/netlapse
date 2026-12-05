@@ -16,11 +16,21 @@ live config.yaml exactly the way the daemon resolves it:
   tfsm_templates.db              config `parser.db_path` or
                                  ~/.netlapse/tfsm_templates.db (Template Lab
                                  edits live here)
+  secrets/ (when present)        config `secrets.public_key` / `secrets.token_key`:
+                                 the restore PUBLIC key (seals config secrets) and
+                                 the token key. The restore PRIVATE key is never
+                                 archived: scrubbed configs in data/ need it,
+                                 kept offline, to get their secrets back.
   data/  (optional)              config `storage.path` — collected snapshots
 
-Data scope: "none" (default) leaves snapshots out; "current" adds the current
-snapshot files but not _history/ (file backend only); "all" adds everything,
+Data scope: "none" (default) leaves snapshots out; "configs" adds every
+device config version (current + _history, with its .sealed secrets) and no
+other capture (file backend only); "current" adds the current snapshot files
+of every capture but not _history/ (file backend only); "all" adds everything,
 including history or the git repository.
+
+Restoring "configs" replaces config files only: every other capture in the
+data directory is left as it is. "current" and "all" replace the directory.
 
 Archive layout (tar.gz):
     manifest.json          first member, so listing/inspecting is cheap
@@ -72,7 +82,14 @@ from netlapse import __version__
 logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
-DATA_SCOPES = ("none", "current", "all")
+DATA_SCOPES = ("none", "configs", "current", "all")
+CONFIG_CAPTURE = "config"
+_CONFIG_FILE_RE = re.compile(
+    rf"^{CONFIG_CAPTURE}(?:\.\d{{8}}T\d{{6}}Z)?\.(?:txt|json|sealed)$")
+
+
+def _is_config_file(name: str) -> bool:
+    return bool(_CONFIG_FILE_RE.match(name))
 DEFINITION_NAMES = ("captures.yaml", "jobs.yaml", "roles.yaml", "volatility.yaml")
 ARCHIVE_RE = re.compile(r"^[A-Za-z0-9._-]+\.tar\.gz$")
 
@@ -103,6 +120,9 @@ class StatePaths:
     data_dir: Path
     backups_dir: Path
     storage_backend: str
+    secrets_public: Path
+    secrets_token: Path
+    secrets_mode: str
 
     @property
     def config_dir(self) -> Path:
@@ -147,6 +167,7 @@ def resolve_state_paths(
     parser_cfg = cfg.get("parser") or {}
     storage_cfg = cfg.get("storage") or {}
     backup_cfg = cfg.get("backup") or {}
+    secrets_cfg = cfg.get("secrets") or {}
 
     return StatePaths(
         config_path=cfg_path,
@@ -162,7 +183,31 @@ def resolve_state_paths(
             backup_cfg.get("dir") or (cfg_path.parent / "backups")
         ).expanduser(),
         storage_backend=str(storage_cfg.get("backend") or "file"),
+        secrets_public=Path(
+            secrets_cfg.get("public_key") or "~/.netlapse/restore/restore_public.pem"
+        ).expanduser(),
+        secrets_token=Path(
+            secrets_cfg.get("token_key") or "~/.netlapse/secrets_token.key"
+        ).expanduser(),
+        secrets_mode=_secrets_mode(secrets_cfg),
     )
+
+
+def _secrets_mode(secrets_cfg: dict) -> str:
+    """'off', or the mode in force ('precise'/'aggressive'/'mixed')."""
+    base = secrets_cfg.get("mode") or "off"
+    modes = {base, *((secrets_cfg.get("platforms") or {}).values())} - {"off"}
+    if not modes:
+        return "off"
+    return modes.pop() if len(modes) == 1 and base != "off" else "mixed"
+
+
+def _key_id(public_pem: Path) -> Optional[str]:
+    try:
+        from netlapse.redact.sealed import key_id, load_public
+        return key_id(load_public(public_pem))
+    except Exception:
+        return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -285,6 +330,8 @@ def _iter_data_files(data_dir: Path, scope: str, exclude: List[Path]) -> Iterato
             p = rootp / f
             if f.endswith(".partial") or p.is_symlink():
                 continue
+            if scope == "configs" and not _is_config_file(f):
+                continue
             yield p
 
 
@@ -321,7 +368,7 @@ def create_backup(
     """
     if data_scope not in DATA_SCOPES:
         raise BackupError(f"data scope must be one of {', '.join(DATA_SCOPES)}")
-    if data_scope == "current" and paths.storage_backend == "git":
+    if data_scope in ("current", "configs") and paths.storage_backend == "git":
         raise BackupError(
             "the git storage backend keeps history inside .git — "
             "use data scope 'all' or 'none'"
@@ -373,6 +420,19 @@ def create_backup(
         if not components["netlapse.db"]:
             raise BackupError(f"no netlapse.db at {paths.dcim_db}")
 
+        # Config-secrets keys: the public key (needed to keep scrubbing) and
+        # the token key (keeps tokens stable). Never the private key.
+        (tmpd / "secrets").mkdir()
+        sec = {"mode": paths.secrets_mode, "restore_key_id": _key_id(paths.secrets_public),
+               "public_key": False, "token_key": False, "private_key": False}
+        for flag, src, arc in (("public_key", paths.secrets_public, "restore_public.pem"),
+                               ("token_key", paths.secrets_token, "secrets_token.key")):
+            if src.is_file():
+                shutil.copy2(src, tmpd / "secrets" / arc)
+                members.append((tmpd / "secrets" / arc, f"state/secrets/{arc}"))
+                sec[flag] = True
+        components["secrets"] = sec
+
         hashes = {arc: _sha256(src) for src, arc in members}
 
         # ── data inventory (walk once; counts go into the manifest) ──
@@ -398,7 +458,8 @@ def create_backup(
             "storage_backend": paths.storage_backend,
             "components": components,
             "sha256": hashes,
-            "data": {"files": len(data_files), "bytes": data_bytes},
+            "data": {"files": len(data_files), "bytes": data_bytes,
+                     "sealed": sum(1 for p in data_files if p.suffix == ".sealed")},
             "source_paths": paths.as_dict(),
         }
         (tmpd / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -470,6 +531,8 @@ def list_backups(backups_dir: Path) -> List[Dict[str, Any]]:
                 "label": m.get("label"),
                 "data_scope": m.get("data_scope"),
                 "data_files": (m.get("data") or {}).get("files"),
+                "data_sealed": (m.get("data") or {}).get("sealed"),
+                "secrets": (m.get("components") or {}).get("secrets"),
             })
         except BackupError as e:
             entry["error"] = str(e)
@@ -599,11 +662,48 @@ def stage_restore(
         "staging": str(staging),
         "manifest": manifest,
         "vault_password": vault_check,
+        "warnings": restore_warnings(manifest, staging, paths),
     }
     (cfg_dir / PENDING_MARKER).write_text(json.dumps(pending, indent=2))
     (cfg_dir / FAILED_MARKER).unlink(missing_ok=True)
     logger.info("Restore staged from %s (vault password: %s)", archive.name, vault_check)
     return pending
+
+
+def restore_warnings(manifest: Dict[str, Any], staging: Path, current: StatePaths) -> List[str]:
+    """What a staged restore will do that is easy to miss, in plain words."""
+    out: List[str] = []
+    scope = manifest.get("data_scope")
+    if scope in (None, "none"):
+        out.append("This archive has no device configs: stored configs and history stay "
+                   "exactly as they are now. Only netlapse's settings, definitions and "
+                   "databases are replaced.")
+    elif scope == "configs":
+        out.append("Stored device configs (current and history) are REPLACED with the archive's; "
+                   "every other capture in the data directory stays as it is now. Configs that "
+                   "exist now and not in the archive are removed.")
+    else:
+        out.append(f"The whole data directory (every capture) is REPLACED with the archive's "
+                   f"({'current only, no history' if scope == 'current' else 'including history'}); "
+                   f"the present one is kept beside it.")
+    archived_cfg = _load_yaml(staging / "state" / "config.yaml")
+    archived_mode = _secrets_mode(archived_cfg.get("secrets") or {})
+    if current.secrets_mode != "off" and archived_mode == "off":
+        out.append("Config secret scrubbing is ON now and OFF in this archive's config.yaml: "
+                   "after the restart, new collections store configs with their secrets in clear.")
+    elif current.secrets_mode == "off" and archived_mode != "off":
+        out.append(f"This archive's config.yaml turns config secret scrubbing on ({archived_mode}).")
+    sec = (manifest.get("components") or {}).get("secrets") or {}
+    archived_kid = sec.get("restore_key_id")
+    current_kid = _key_id(current.secrets_public)
+    sealed = (manifest.get("data") or {}).get("sealed") or 0
+    if scope not in (None, "none") and sealed:
+        out.append(f"{sealed} archived config versions are scrubbed: their secrets come back only "
+                   f"with restore key {archived_kid or '(unknown)'}'s private key and passphrase.")
+    if sec.get("public_key") and current_kid and archived_kid and archived_kid != current_kid:
+        out.append(f"Replaces the restore public key: configs collected after the restart are "
+                   f"sealed to {archived_kid}, not {current_kid}.")
+    return out
 
 
 def _check_vault_password(vault_file: Path) -> str:
@@ -677,7 +777,11 @@ def apply_pending_restore(config_path: Optional[Path] = None) -> Optional[Dict[s
     # 1. Durable undo: state-only backup of what is here now.
     try:
         if current.config_path.exists() and current.dcim_db.exists():
-            pre = create_backup(current, "none", label="pre-restore")
+            # A configs restore replaces files in place (nothing is kept
+            # beside it), so its undo has to carry the configs it replaces.
+            pre_scope = ("configs" if manifest.get("data_scope") == "configs"
+                         and current.storage_backend != "git" else "none")
+            pre = create_backup(current, pre_scope, label="pre-restore")
             result["pre_restore_backup"] = pre["name"]
     except Exception as e:
         shutil.rmtree(staging, ignore_errors=True)
@@ -701,6 +805,15 @@ def apply_pending_restore(config_path: Optional[Path] = None) -> Optional[Dict[s
     }
     for name, dst in db_targets.items():
         src = staging / "state" / name
+        if src.is_file():
+            plan.append((src, dst))
+    # Config-secrets keys, where the restored config says they live. An
+    # archive without them (older, or scrubbing never used) leaves the
+    # current ones in place: removing a token key or public key would only
+    # break scrubbing, never undo it.
+    for arc, dst in (("restore_public.pem", target.secrets_public),
+                     ("secrets_token.key", target.secrets_token)):
+        src = staging / "state" / "secrets" / arc
         if src.is_file():
             plan.append((src, dst))
     # Definition files present now but absent from the archive are removed.
@@ -735,7 +848,26 @@ def apply_pending_restore(config_path: Optional[Path] = None) -> Optional[Dict[s
             _move(src, dst)
             placed.append(dst)
 
-        if manifest.get("data_scope") not in (None, "none"):
+        if manifest.get("data_scope") == "configs":
+            # Config files only: park every config file there now, then put
+            # the archived ones in place. Other captures are not touched.
+            staged_data = staging / "data"
+            for root, _dirs, files in os.walk(target.data_dir):
+                for f in files:
+                    if _is_config_file(f):
+                        cur = Path(root) / f
+                        rel = cur.relative_to(target.data_dir)
+                        dst = park_dir / "data" / rel
+                        _move(cur, dst)
+                        parked.append((dst, cur))
+            if staged_data.is_dir():
+                for root, _dirs, files in os.walk(staged_data):
+                    for f in files:
+                        src = Path(root) / f
+                        dst = target.data_dir / src.relative_to(staged_data)
+                        _move(src, dst)
+                        placed.append(dst)
+        elif manifest.get("data_scope") not in (None, "none"):
             staged_data = staging / "data"
             if target.data_dir.exists():
                 data_parked = target.data_dir.with_name(
@@ -774,6 +906,7 @@ def apply_pending_restore(config_path: Optional[Path] = None) -> Optional[Dict[s
 
     result["applied_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     result["vault_password"] = pending.get("vault_password")
+    result["warnings"] = pending.get("warnings") or []
     if data_parked:
         result["previous_data_dir"] = str(data_parked)
     (cfg_dir / LAST_RESTORE).write_text(json.dumps(result, indent=2))

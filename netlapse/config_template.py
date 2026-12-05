@@ -42,6 +42,17 @@ storage:
   # git:                 # git backend only
   #   commit_trailers: true   # append device/job metadata as commit trailers
 
+# Config secrets. Scrubbed configs are stored with tokens in place of secrets;
+# the secrets are sealed to a restore key (python -m netlapse.redact.cli init)
+# and only its passphrase-protected private key restores them. When on, a
+# config that cannot be sealed is not stored (logged), never stored in clear.
+# secrets:
+#   mode: precise        # off (default) | precise | aggressive
+#   platforms:           # per-platform override of mode
+#     cisco_nxos: aggressive
+#   public_key: ~/.netlapse/restore/restore_public.pem
+#   token_key: ~/.netlapse/secrets_token.key
+
 # DCIM (device inventory) SQLite database — devices, sites, roles, schedules.
 dcim_db: ~/.netlapse/netlapse.db
 

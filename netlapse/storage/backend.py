@@ -43,6 +43,10 @@ class Snapshot:
     collected_at: Optional[datetime] = None
     template_name: Optional[str] = None
     template_score: Optional[float] = None
+    # Restore-vault envelope (JSON) for a scrubbed raw_text, written beside
+    # the raw file as {capture_type}.sealed and versioned with it. None when
+    # raw_text is the device output as collected. See netlapse.redact.
+    sealed: Optional[str] = None
 
 
 @dataclass
@@ -501,6 +505,11 @@ class StorageBackend(abc.ABC):
 
     def _parsed_filename(self, capture_type: str) -> str:
         return f"{capture_type}.json"
+
+    def _sealed_filename(self, capture_type: str) -> str:
+        # Not .txt: every capture/history scan globs *.txt, so this file is
+        # never mistaken for a capture type or a version.
+        return f"{capture_type}.sealed"
 
     def _structured_with_schema(
         self,

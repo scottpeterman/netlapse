@@ -66,10 +66,11 @@ export function render() {
                     </div>
                     <div style="padding:12px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--border-light)">
                         <select class="select" id="bk-scope" style="padding:4px 8px;font-size:12px"
-                                title="What to include besides config, definitions and databases">
-                            <option value="none">State only (config, definitions, DBs)</option>
-                            <option value="current">+ current snapshots</option>
-                            <option value="all">+ all snapshots incl. history</option>
+                                title="Device configs and other collected snapshots are only in the archive when chosen here">
+                            <option value="configs">Settings + device configs &amp; history</option>
+                            <option value="all">Settings + every capture &amp; history (large)</option>
+                            <option value="current">Settings + every capture, no history</option>
+                            <option value="none">Settings only — NO device configs</option>
                         </select>
                         <input class="input" id="bk-label" placeholder="label (optional)" maxlength="40"
                                style="padding:4px 8px;font-size:12px;width:150px">
@@ -82,9 +83,11 @@ export function render() {
                     <div id="bk-banner"></div>
                     <div id="bk-list" style="padding:0"><div class="loading" style="padding:14px 16px">Loading…</div></div>
                     <div class="text-faint fs-11" style="padding:8px 16px 12px">
-                        Archives contain the encrypted vault and user password hashes. A restore replaces
-                        config, definitions, users, credentials and templates (and snapshots, if the archive
-                        has them), takes a pre-restore backup first, and is applied on the next restart.
+                        "Settings" is netlapse itself: config.yaml, definitions, devices/jobs/users DB, the
+                        encrypted credential vault, templates and the restore public key. Device configs and
+                        other collected snapshots are in an archive only when it says so. When configs are
+                        scrubbed, their secrets come back only with the restore private key, which is never
+                        archived. A restore takes a pre-restore backup first and is applied on the next restart.
                     </div>
                 </div>
             </div>
@@ -186,7 +189,7 @@ function renderBackupBanner(st) {
                 <span class="fs-12">Restore of <code class="code">${escapeHtml(p.archive_name)}</code> is staged —
                     <strong>restart netlapse to apply it</strong> (e.g. <code class="code">docker restart &lt;container&gt;</code>).</span>
                 <button class="btn btn-sm" id="bk-cancel" style="margin-left:auto">Cancel restore</button>
-            </div>${vault}</div>`);
+            </div>${vault}${_warnList(p.warnings)}</div>`);
     }
     const last = st.last_restore;
     if (last && !(p && p.archive_name)) {
@@ -207,6 +210,12 @@ function renderBackupBanner(st) {
     });
 }
 
+function _warnList(warnings) {
+    if (!warnings || !warnings.length) return '';
+    return `<ul class="fs-12" style="margin:6px 0 0 18px;padding:0">${warnings.map(w =>
+        `<li>${escapeHtml(w)}</li>`).join('')}</ul>`;
+}
+
 function renderBackupList(st) {
     const el = document.getElementById('bk-list');
     if (!el) return;
@@ -215,7 +224,19 @@ function renderBackupList(st) {
         el.innerHTML = '<div class="text-muted fs-12" style="padding:14px 16px">No backups yet.</div>';
         return;
     }
-    const scopeLabel = { none: 'state', current: 'state + current', all: 'state + history' };
+    const scopeLabel = {
+        none: '<span style="color:var(--orange)">settings only · no device configs</span>',
+        configs: 'settings + device configs &amp; history',
+        current: 'settings + every capture, no history',
+        all: 'settings + every capture &amp; history',
+    };
+    const secretsNote = r => {
+        const s = r.secrets;
+        if (!s || !s.mode || s.mode === 'off') return '';
+        const kid = s.restore_key_id ? ` · key <code class="code">${escapeHtml(s.restore_key_id)}</code>` : '';
+        const sealed = r.data_sealed ? `, ${r.data_sealed} sealed` : '';
+        return `<div class="text-faint fs-11">secrets scrubbed (${escapeHtml(s.mode)}${sealed})${kid}</div>`;
+    };
     el.innerHTML = `<div class="table-wrap"><table>
         <thead><tr><th>Backup</th><th>Contents</th><th>Size</th><th></th></tr></thead>
         <tbody>${rows.map(r => `
@@ -223,7 +244,7 @@ function renderBackupList(st) {
                 <td><code class="mono fs-11">${escapeHtml(r.name)}</code>
                     <div class="text-faint fs-11">${escapeHtml(_shortDate(r.created_at || r.modified))}${r.host ? ' · ' + escapeHtml(r.host) : ''}${r.netlapse_version ? ' · v' + escapeHtml(r.netlapse_version) : ''}</div></td>
                 <td class="fs-12">${r.error ? `<span style="color:var(--red)">${escapeHtml(r.error)}</span>`
-                    : escapeHtml(scopeLabel[r.data_scope] || r.data_scope || '—') + (r.data_files ? ` <span class="text-faint">(${r.data_files} files)</span>` : '')}</td>
+                    : (scopeLabel[r.data_scope] || escapeHtml(r.data_scope || '—')) + (r.data_files ? ` <span class="text-faint">(${r.data_files} files)</span>` : '') + secretsNote(r)}</td>
                 <td class="mono fs-12" style="white-space:nowrap">${formatBytes(r.size)}</td>
                 <td style="white-space:nowrap;text-align:right">
                     <a class="btn btn-sm" href="${api.admin.backup.downloadUrl(r.name)}" download>${icons.download}</a>
@@ -243,7 +264,8 @@ function renderBackupList(st) {
 async function startBackup() {
     const scope = document.getElementById('bk-scope').value;
     const label = document.getElementById('bk-label').value.trim();
-    if (scope === 'all' && !confirm('Including full history can produce a very large archive and take several minutes. Continue?')) return;
+    if (scope === 'none' && !confirm('Settings only: this archive will NOT contain any device configs or other collected snapshots. Continue?')) return;
+    if (scope === 'all' && !confirm('Every capture with full history can produce a very large archive and take several minutes. Continue?')) return;
     try {
         await api.admin.backup.create(scope, label);
     } catch (e) {
@@ -256,9 +278,10 @@ async function startBackup() {
 
 async function restoreBackup(name, rows) {
     const r = rows.find(x => x.name === name) || {};
-    const dataNote = r.data_scope && r.data_scope !== 'none'
-        ? 'The current data directory will be REPLACED with the archived snapshots (the old one is kept beside it).'
-        : 'Collected snapshots are not in this archive and will be left as they are.';
+    const dataNote = {
+        none: 'This archive has NO device configs: stored configs stay as they are. Only netlapse settings are restored.',
+        configs: 'Stored device configs (current and history) will be REPLACED with the archived ones; other captures are left as they are.',
+    }[r.data_scope || 'none'] || 'The whole data directory will be REPLACED with the archived snapshots (the current one is kept beside it).';
     const typed = prompt(
         `Restore ${name}?\n\n` +
         'This replaces config.yaml, definitions, devices/jobs/history, users, vault credentials and templates ' +

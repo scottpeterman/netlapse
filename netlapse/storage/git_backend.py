@@ -174,10 +174,30 @@ class GitBackend(StorageBackend):
 
             # Raw text
             raw_path = device_dir / self._raw_filename(snapshot.capture_type)
+            raw_changed = (
+                not raw_path.exists()
+                or raw_path.read_text(encoding="utf-8", errors="replace") != snapshot.raw_text
+            )
             raw_path.write_text(snapshot.raw_text, encoding="utf-8")
             files_to_add.append(
                 str(raw_path.relative_to(self.base_path))
             )
+
+            # Sealed secrets: only with a raw change. Each seal is freshly
+            # randomized, so rewriting it for unchanged raw would commit on
+            # every collection.
+            if raw_changed:
+                sealed_path = device_dir / self._sealed_filename(snapshot.capture_type)
+                sealed_rel = str(sealed_path.relative_to(self.base_path))
+                if snapshot.sealed is not None:
+                    sealed_path.write_text(snapshot.sealed, encoding="utf-8")
+                    files_to_add.append(sealed_rel)
+                elif sealed_path.exists():
+                    try:
+                        self.repo.index.remove([sealed_rel])
+                    except Exception:
+                        pass   # written but never committed
+                    sealed_path.unlink()
 
             # Parsed JSON (if available)
             if snapshot.parsed_data is not None:
