@@ -333,17 +333,25 @@ class GitBackend(StorageBackend):
             except json.JSONDecodeError:
                 logger.warning("Corrupt JSON at %s", parsed_path)
 
-        # Get the commit time for this file
+        # The parsed envelope records when it was collected; only fall back to
+        # the file's last commit (a history walk per request) without one.
         collected_at = None
-        try:
-            rel_path = str(raw_path.relative_to(self.base_path))
-            commits = list(self.repo.iter_commits(paths=rel_path, max_count=1))
-            if commits:
-                collected_at = datetime.utcfromtimestamp(
-                    commits[0].committed_date
-                )
-        except Exception:
-            pass
+        stamp = parsed_data.get("collected_at") if isinstance(parsed_data, dict) else None
+        if stamp:
+            try:
+                collected_at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).replace(tzinfo=None)
+            except ValueError:
+                collected_at = None
+        if collected_at is None:
+            try:
+                rel_path = str(raw_path.relative_to(self.base_path))
+                commits = list(self.repo.iter_commits(paths=rel_path, max_count=1))
+                if commits:
+                    collected_at = datetime.utcfromtimestamp(
+                        commits[0].committed_date
+                    )
+            except Exception:
+                pass
 
         return Snapshot(
             device=device,

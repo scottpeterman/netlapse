@@ -1,19 +1,28 @@
 /**
  * Forwarding View
  *
- * The forwarding model over stored captures: every endpoint (leaf/TOR) to
- * every other, both directions, plus an offline trace from any device to any
- * address. Nothing here touches a device.
+ * The forwarding model over stored captures: every endpoint to every other,
+ * both directions, plus an offline trace from any device to any address.
+ * Nothing here touches a device.
+ *
+ * Nothing is built until at least one site is picked: a model over every site
+ * reads every route table and is rarely the question. Endpoints are picked by
+ * DCIM role (plus optional platform/manufacturer), defaulting to
+ * forwarding.yaml; the destination is each endpoint's own subnet, or its
+ * loopback /32 for routers, edges and cores.
  *
  * Data sources:
  *   /api/v1/sites
- *   /api/v1/forwarding/matrix   ?site&as_of&refresh
+ *   /api/v1/forwarding/options  ?site                    roles/platforms/manufacturers in scope
+ *   /api/v1/forwarding/matrix   ?site&as_of&refresh&roles&platforms&manufacturers&dest_mode
  *   /api/v1/forwarding/trace    ?src&dest&site&as_of
  *   /api/v1/forwarding/report   standalone HTML (new tab)
  *   /api/v1/forwarding/pairs.csv
  *
  * Deep link: #/forwarding?site=iad1,iad2&as_of=2026-11-20T12:00:00Z
+ *            &roles=router&dest=loopback
  *            &pair=tor424.iad2|tor5-6131.iad1&trace=tor424.iad2~10.7.22.10
+ * A link with site= builds on open; one without waits for a site.
  */
 
 import { api } from '../api.js';
@@ -21,6 +30,14 @@ import { escapeHtml } from '../components.js';
 
 let _siteList = [];
 let _sites = [];
+let _roles = null;        // null = forwarding.yaml default; else explicit role slugs
+let _platform = '';
+let _mfr = '';
+let _dest = '';           // '' = forwarding.yaml default
+let _jnh = '';            // Junos next hops: '' default, 'auto' (from config), 'fib' (">" only), 'rib' (whole active path)
+let _opts = null;         // /forwarding/options for the selected sites
+let _optsToken = 0;
+let _builtQuery = null;   // scope query of the data on screen
 let _asOf = '';
 let _pair = '';
 let _trace = '';
@@ -41,6 +58,11 @@ const short = (n) => String(n).replace(/\.[^.]+$/, '');
 function readHash() {
     const q = new URLSearchParams((location.hash.split('?')[1]) || '');
     _sites = (q.get('site') || '').split(',').filter(Boolean);
+    _roles = q.has('roles') ? q.get('roles').split(',').filter(Boolean) : null;
+    _platform = q.get('platform') || '';
+    _mfr = q.get('mfr') || '';
+    _dest = q.get('dest') || '';
+    _jnh = q.get('jnh') || '';
     _asOf = q.get('as_of') || '';
     _pair = q.get('pair') || '';
     _trace = q.get('trace') || '';
@@ -50,6 +72,11 @@ function readHash() {
 function writeHash() {
     const q = new URLSearchParams();
     if (_sites.length) q.set('site', _sites.join(','));
+    if (_roles) q.set('roles', _roles.join(','));
+    if (_platform) q.set('platform', _platform);
+    if (_mfr) q.set('mfr', _mfr);
+    if (_dest) q.set('dest', _dest);
+    if (_jnh) q.set('jnh', _jnh);
     if (_asOf) q.set('as_of', _asOf);
     if (_pair) q.set('pair', _pair);
     if (_trace) q.set('trace', _trace);
@@ -61,6 +88,11 @@ function writeHash() {
 function scopeQuery(extra = {}) {
     const q = new URLSearchParams();
     if (_sites.length) q.set('site', _sites.join(','));
+    if (_roles && _roles.length) q.set('roles', _roles.join(','));
+    if (_platform) q.set('platforms', _platform);
+    if (_mfr) q.set('manufacturers', _mfr);
+    if (_dest) q.set('dest_mode', _dest);
+    if (_jnh) q.set('junos_nh', _jnh);
     if (_asOf) q.set('as_of', _asOf);
     for (const [k, v] of Object.entries(extra)) if (v !== '' && v != null) q.set(k, v);
     return q.toString();
@@ -100,8 +132,8 @@ export function render() {
             .fw-legend { display:flex; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--text-muted); }
             .fw-sw { display:inline-block; width:12px; height:12px; border-radius:2px; vertical-align:-2px;
                      margin-right:4px; border:1px solid rgba(0,0,0,.08); position:relative; }
-            .fw-layers { display:flex; flex-wrap:wrap; gap:10px; padding-bottom:4px; }
-            .fw-layer { display:flex; flex-direction:column; gap:6px; width:260px; }
+            .fw-layers { display:flex; flex-wrap:nowrap; gap:10px; padding-bottom:6px; overflow-x:auto; align-items:flex-start; }
+            .fw-layer { display:flex; flex-direction:column; gap:6px; width:250px; flex:0 0 250px; }
             .fw-hop { font-size:11px; color:var(--text-faint); }
             .fw-node { border:1px solid var(--border); border-left:4px solid var(--blue); border-radius:var(--r);
                        padding:6px 8px; background:var(--surface-alt); font-size:12px; }
@@ -128,12 +160,32 @@ export function render() {
                        border-top-color:var(--blue); border-radius:50%; animation:fwspin .8s linear infinite;
                        vertical-align:-2px; margin-right:6px; }
             @keyframes fwspin { to { transform:rotate(360deg); } }
+            .fw-label { font-size:11px; color:var(--text-faint); text-transform:uppercase; letter-spacing:.04em; margin-right:2px; }
+            .fw-roles { display:flex; gap:6px; flex-wrap:wrap; }
+            .fw-roles .pill { cursor:pointer; }
+            .fw-roles .pill .c { color:var(--text-faint); margin-left:4px; font-size:10px; }
+            .fw-roles .pill.active .c { color:inherit; opacity:.75; }
+            .fw-hint { font-size:12px; color:var(--text-muted); }
+            .fw-hint.warn { color:var(--orange); }
+            #fw-build.fw-dirty { box-shadow:0 0 0 3px var(--blue-bg); }
+            .fw-cover { font-size:12px; padding:8px 10px; margin-bottom:10px; border-radius:var(--r);
+                        background:var(--orange-bg); border:1px solid var(--orange-border); color:var(--text); }
+            .fw-cover div + div { margin-top:4px; }
+            .fw-empty { padding:40px 20px; text-align:center; color:var(--text-muted); font-size:13px; }
+            .fw-empty b { color:var(--text); }
+            .fw-modal { max-width:460px; }
+            .fw-modal .modal-body { padding:18px 20px; font-size:13px; }
+            .fw-modal .fw-big { display:flex; align-items:center; gap:10px; font-size:14px; margin-bottom:10px; }
+            .fw-modal .fw-big .fw-spin { width:18px; height:18px; margin:0; }
+            .fw-modal .fw-scope div { font-size:12px; color:var(--text-muted); margin:2px 0; }
+            .fw-modal .fw-foot { display:flex; justify-content:space-between; align-items:center; margin-top:14px; }
         </style>
 
         <div class="card" style="margin-bottom:12px">
             <div class="card-head" style="flex-direction:column;align-items:stretch;gap:10px">
                 <div class="fw-row" style="justify-content:space-between">
-                    <div class="fw-sites" id="fw-sites"><span class="text-faint fs-11">Loading sites…</span></div>
+                    <div class="fw-row"><span class="fw-label">Sites</span>
+                        <div class="fw-sites" id="fw-sites"><span class="text-faint fs-11">Loading sites…</span></div></div>
                     <div class="fw-row">
                         <input class="input" id="fw-asof" style="width:270px" placeholder="as of (UTC ISO) — blank = latest"
                                value="${esc(_asOf)}">
@@ -141,6 +193,18 @@ export function render() {
                         <button class="btn btn-sm" id="fw-rebuild" title="Rebuild even if no capture changed">Rebuild</button>
                     </div>
                 </div>
+                <div class="fw-row" style="justify-content:space-between">
+                    <div class="fw-row"><span class="fw-label">Endpoints</span>
+                        <div class="fw-roles" id="fw-roles"><span class="text-faint fs-11">pick a site</span></div></div>
+                    <div class="fw-row">
+                        <select class="select" id="fw-platform" style="width:170px"></select>
+                        <select class="select" id="fw-mfr" style="width:170px"></select>
+                        <select class="select" id="fw-dest-mode" style="width:230px"></select>
+                        <select class="select" id="fw-jnh" style="width:210px"
+                                title="Junos show route marks one next hop &gt; even when a forwarding-table export load-balances across all of them. Auto reads each device&#39;s stored config to decide."></select>
+                    </div>
+                </div>
+                <div class="fw-hint" id="fw-scope-hint"></div>
                 <div class="fw-row" style="justify-content:space-between">
                     <div class="fw-row">
                         <select class="select" id="fw-mode" style="width:230px">
@@ -161,6 +225,12 @@ export function render() {
             </div>
         </div>
 
+        <div class="card" id="fw-empty" style="margin-bottom:12px"><div class="fw-empty">
+            <b>Pick one or more sites</b>, choose which devices are endpoints, then <b>Build</b>.<br>
+            <span class="text-faint">The first build after a collection run reads every in-scope route table.</span>
+        </div></div>
+
+        <div id="fw-results" style="display:none">
         <div class="stat-row" id="fw-cards"></div>
 
         <div class="card" style="margin-bottom:12px">
@@ -169,6 +239,7 @@ export function render() {
                 <div class="fw-legend" id="fw-legend"></div>
             </div>
             <div style="padding:12px">
+                <div class="fw-cover" id="fw-cover" style="display:none"></div>
                 <div class="fw-wrap"><table class="fw-mx" id="fw-mx"></table></div>
                 <div class="fw-status" style="margin-top:6px">Rows are sources, columns are destinations. A dot marks pairs whose
                     reverse path crosses a different set of devices. Click a cell for both directions.</div>
@@ -204,6 +275,7 @@ export function render() {
             <div class="fw-status" style="padding:8px 14px">Fanout is the number of distinct first-hop devices toward each
                 destination. A maximum of 1 means the endpoint forwards on a single uplink to every destination.</div>
         </div>
+        </div>
     `;
 }
 
@@ -217,6 +289,26 @@ export async function init() {
     document.getElementById('fw-build').addEventListener('click', () => { readControls(); load(false); });
     document.getElementById('fw-rebuild').addEventListener('click', () => { readControls(); load(true); });
     document.getElementById('fw-asof').addEventListener('keydown', (e) => { if (e.key === 'Enter') { readControls(); load(false); } });
+    document.getElementById('fw-asof').addEventListener('input', () => { readControls(); updateBuildState(); });
+    document.getElementById('fw-platform').addEventListener('change', (e) => { _platform = e.target.value; writeHash(); updateBuildState(); });
+    document.getElementById('fw-mfr').addEventListener('change', (e) => { _mfr = e.target.value; writeHash(); updateBuildState(); });
+    document.getElementById('fw-jnh').addEventListener('change', (e) => {
+        _jnh = e.target.value === defaults().junos_nh ? '' : e.target.value;
+        writeHash(); updateBuildState();
+    });
+    document.getElementById('fw-dest-mode').addEventListener('change', (e) => {
+        _dest = e.target.value === (_opts && _opts.defaults.dest) ? '' : e.target.value;
+        writeHash(); updateBuildState();
+    });
+    document.getElementById('fw-roles').addEventListener('click', (e) => {
+        const p = e.target.closest('.pill[data-role]');
+        if (!p) return;
+        const cur = effectiveRoles();
+        const r = p.dataset.role;
+        _roles = cur.includes(r) ? cur.filter(x => x !== r) : [...cur, r];
+        writeHash();
+        renderScope();
+    });
     document.getElementById('fw-trace-go').addEventListener('click', runTrace);
     document.getElementById('fw-dest').addEventListener('keydown', (e) => { if (e.key === 'Enter') runTrace(); });
     document.getElementById('fw-mx').addEventListener('click', (e) => {
@@ -238,13 +330,21 @@ export async function init() {
     try {
         _siteList = await api.sites();
     } catch (e) { _siteList = []; }
+    // A deep link may name a site that no longer exists.
+    const known = new Set(siteRows().map(s => s.slug));
+    _sites = _sites.filter(s => known.has(s));
     renderSites();
-    await load(false);
+    await loadOptions();
+    // Only a link that names a site builds on open.
+    if (_sites.length && buildBlocker() === '') await load(false);
+    else updateBuildState();
 }
 
 export function destroy() {
     _loadToken++;
+    _optsToken++;
     if (_timer) { clearInterval(_timer); _timer = null; }
+    closeModal();
 }
 
 function readControls() {
@@ -252,53 +352,285 @@ function readControls() {
     writeHash();
 }
 
+function siteRows() {
+    return Array.isArray(_siteList) ? _siteList : (_siteList.sites || []);
+}
+
 function renderSites() {
     const el = document.getElementById('fw-sites');
-    const list = Array.isArray(_siteList) ? _siteList : (_siteList.sites || []);
-    const pills = [`<span class="pill${_sites.length ? '' : ' active'}" data-site="">All sites</span>`]
-        .concat(list.map(s => `<span class="pill${_sites.includes(s.slug) ? ' active' : ''}" data-site="${esc(s.slug)}">${esc(s.slug)}</span>`));
-    el.innerHTML = pills.join('');
+    const list = siteRows();
+    el.innerHTML = list.length
+        ? list.map(s => `<span class="pill${_sites.includes(s.slug) ? ' active' : ''}" data-site="${esc(s.slug)}"
+              title="${esc(s.name || s.slug)}${s.device_count != null ? ` · ${s.device_count} devices` : ''}">${esc(s.slug)}</span>`).join('')
+        : '<span class="text-faint fs-11">No sites in DCIM</span>';
     el.onclick = (e) => {
         const p = e.target.closest('.pill');
         if (!p) return;
         const slug = p.dataset.site;
-        if (!slug) _sites = [];
-        else _sites = _sites.includes(slug) ? _sites.filter(x => x !== slug) : [..._sites, slug];
+        _sites = _sites.includes(slug) ? _sites.filter(x => x !== slug) : [..._sites, slug];
         renderSites();
         writeHash();
+        loadOptions();
     };
+}
+
+
+// ── endpoint scope ───────────────────────────────────────────────────
+
+function defaults() {
+    return (_opts && _opts.defaults) || { roles: [], match: null, platforms: [], manufacturers: [], dest: 'subnet', junos_nh: 'auto' };
+}
+
+function effectiveRoles() {
+    return _roles !== null ? _roles : defaults().roles;
+}
+
+async function loadOptions() {
+    const token = ++_optsToken;
+    if (!_sites.length) {
+        _opts = null;
+        renderScope();
+        return;
+    }
+    try {
+        const o = await api.forwarding.options(new URLSearchParams({ site: _sites.join(',') }).toString());
+        if (token !== _optsToken) return;
+        _opts = o;
+    } catch (e) {
+        if (token !== _optsToken) return;
+        _opts = null;
+        document.getElementById('fw-scope-hint').innerHTML =
+            `<span style="color:var(--red)">Couldn't load roles: ${esc(e.message)}</span>`;
+    }
+    renderScope();
+}
+
+function optionRows(list, selected, anyLabel) {
+    const rows = [...(list || [])];
+    if (selected && !rows.some(r => r.slug === selected)) rows.push({ slug: selected, name: selected, devices: 0 });
+    return `<option value="">${anyLabel}</option>` + rows.map(r =>
+        `<option value="${esc(r.slug)}"${r.slug === selected ? ' selected' : ''}>${esc(r.name)} (${r.devices})</option>`).join('');
+}
+
+function renderScope() {
+    const rolesEl = document.getElementById('fw-roles');
+    const pf = document.getElementById('fw-platform');
+    const mf = document.getElementById('fw-mfr');
+    const dm = document.getElementById('fw-dest-mode');
+    const jn = document.getElementById('fw-jnh');
+    const on = !!_opts;
+    [pf, mf, dm, jn].forEach(x => { x.disabled = !on; });
+    if (!on) {
+        rolesEl.innerHTML = `<span class="text-faint fs-11">${_sites.length ? 'Loading roles…' : 'pick a site'}</span>`;
+        pf.innerHTML = '<option value="">Any platform</option>';
+        mf.innerHTML = '<option value="">Any manufacturer</option>';
+        dm.innerHTML = '<option value="">Destination</option>';
+        jn.innerHTML = '<option value="">Junos next hops</option>';
+        updateBuildState();
+        return;
+    }
+    const sel = effectiveRoles();
+    const rows = [..._opts.roles];
+    for (const r of sel) if (!rows.some(x => x.slug === r)) rows.push({ slug: r, name: r, devices: 0 });
+    rows.sort((a, b) => a.slug.localeCompare(b.slug));
+    rolesEl.innerHTML = rows.length
+        ? rows.map(r => `<span class="pill${sel.includes(r.slug) ? ' active' : ''}" data-role="${esc(r.slug)}"
+              title="${esc(r.name)}: ${r.devices} device${r.devices === 1 ? '' : 's'} in the selected sites">${esc(r.slug)}<span class="c">${r.devices}</span></span>`).join('')
+        : '<span class="text-faint fs-11">No devices with a role in these sites</span>';
+    pf.innerHTML = optionRows(_opts.platforms, _platform, 'Any platform');
+    mf.innerHTML = optionRows(_opts.manufacturers, _mfr, 'Any manufacturer');
+    const d = defaults().dest;
+    const modes = [['subnet', 'Dest: endpoint subnet'], ['loopback', 'Dest: loopback /32']];
+    if (d === 'list' || _dest === 'list') modes.push(['list', 'Dest: forwarding.yaml list']);
+    dm.innerHTML = modes.map(([v, t]) => `<option value="${v}">${t}${v === d ? ' ·default' : ''}</option>`).join('');
+    dm.value = _dest || d;
+    const jd = defaults().junos_nh || 'auto';
+    jn.innerHTML = [['auto', 'Junos NH: auto from config'], ['fib', 'Junos NH: only (>)'], ['rib', 'Junos NH: all active-path']]
+        .map(([v, t]) => `<option value="${v}">${t}${v === jd ? ' ·default' : ''}</option>`).join('');
+    jn.value = _jnh || jd;
+    updateBuildState();
+}
+
+function scopeSummary() {
+    const roles = effectiveRoles();
+    const d = defaults();
+    const parts = [];
+    if (roles.length) parts.push(`roles ${roles.join(', ')}`);
+    if (_roles === null && d.match) parts.push(`name matching ${d.match}`);
+    const pf = _platform || (_roles === null ? (d.platforms || []).join(', ') : '');
+    const mf = _mfr || (_roles === null ? (d.manufacturers || []).join(', ') : '');
+    if (pf) parts.push(`platform ${pf}`);
+    if (mf) parts.push(`manufacturer ${mf}`);
+    return parts.join(' · ');
+}
+
+// '' when a build can run, else why not.
+function buildBlocker() {
+    if (!_sites.length) return 'Pick at least one site.';
+    if (_opts && _roles !== null && !_roles.length && !_platform && !_mfr) return 'Pick at least one endpoint role.';
+    if (_opts && _roles === null && !defaults().roles.length && !defaults().match && !_platform && !_mfr)
+        return 'forwarding.yaml selects no endpoints: pick a role.';
+    return '';
+}
+
+function predictedEndpoints() {
+    // Exact for roles alone; platform/manufacturer narrowing and the yaml name
+    // regex are applied server-side, so those show as "up to".
+    if (!_opts) return null;
+    if (_roles === null && defaults().match) return null;
+    const sel = new Set(effectiveRoles());
+    const n = _opts.roles.filter(r => sel.has(r.slug)).reduce((a, r) => a + r.devices, 0);
+    return { n, upTo: !!(_platform || _mfr || (_roles === null && ((defaults().platforms || []).length || (defaults().manufacturers || []).length))) };
+}
+
+function updateBuildState() {
+    const btn = document.getElementById('fw-build');
+    const rb = document.getElementById('fw-rebuild');
+    if (!btn) return;
+    const why = buildBlocker();
+    btn.disabled = rb.disabled = !!why;
+    const dirty = !why && _builtQuery !== null && scopeQuery() !== _builtQuery;
+    btn.classList.toggle('fw-dirty', dirty || (!why && _builtQuery === null));
+    const hint = document.getElementById('fw-scope-hint');
+    if (why) { hint.className = 'fw-hint warn'; hint.textContent = why; return; }
+    const pe = predictedEndpoints();
+    let h = `Endpoints: ${esc(scopeSummary() || 'none')}`;
+    if (pe) h += ` · ${pe.upTo ? 'up to ' : ''}${pe.n} device${pe.n === 1 ? '' : 's'}`;
+    if (pe && pe.n > 150) h += ` <span style="color:var(--orange)">· ${pe.n * (pe.n - 1)} directed pairs, expect a long build</span>`;
+    const dmode = _dest || defaults().dest;
+    if (dmode === 'subnet' && effectiveRoles().some(r => /^(router|edge|border|peer|core|spine|distribution|agg)/.test(r)))
+        h += ` <span style="color:var(--orange)">· routers, aggs, cores and spines rarely own a subnet of their own: use loopback /32</span>`;
+    if (dirty) h += ` <span style="color:var(--blue)">· selection changed, Build to apply</span>`;
+    hint.className = 'fw-hint';
+    hint.innerHTML = h;
 }
 
 function setStatus(html) { document.getElementById('fw-status').innerHTML = html; }
 
+
+// ── build modal ──────────────────────────────────────────────────────
+
+function openModal(t0, refresh) {
+    closeModal();
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay';
+    ov.id = 'fw-modal';
+    ov.innerHTML = `
+        <div class="modal-container fw-modal" role="dialog" aria-modal="true" aria-labelledby="fw-modal-title">
+            <div class="modal-header"><div class="modal-title" id="fw-modal-title"><b>${refresh ? 'Rebuilding' : 'Building'} forwarding model</b></div></div>
+            <div class="modal-body">
+                <div class="fw-big"><span class="fw-spin"></span><span id="fw-modal-time">0s</span></div>
+                <div class="fw-scope">
+                    <div>Sites: ${esc(_sites.join(', '))}</div>
+                    <div>Endpoints: ${esc(scopeSummary() || 'forwarding.yaml')}</div>
+                    <div>Destination: ${esc(_dest || defaults().dest)}</div>
+                    <div>Junos next hops: ${({ auto: 'per device from its config', rib: 'every next hop of the active path', fib: 'only the one marked >' })[_jnh || defaults().junos_nh || 'auto']}</div>
+                    <div>${esc(_asOf ? 'As of ' + _asOf : 'Latest captures')}</div>
+                </div>
+                <div class="fw-foot">
+                    <span class="text-faint fs-11">A cached model returns at once; a cold build reads every in-scope route table.</span>
+                    <button class="btn btn-sm" id="fw-modal-cancel">Cancel</button>
+                </div>
+            </div>
+        </div>`;
+    document.body.appendChild(ov);
+    document.getElementById('fw-modal-cancel').onclick = () => {
+        _loadToken++;
+        if (_timer) { clearInterval(_timer); _timer = null; }
+        closeModal();
+        setStatus(`Stopped waiting after ${Math.round((Date.now() - t0) / 1000)}s. <span class="text-faint">The build finishes
+            on the server and is cached: Build again to pick it up.</span>`);
+        updateBuildState();
+    };
+}
+
+function closeModal() {
+    const m = document.getElementById('fw-modal');
+    if (m) m.remove();
+}
+
 async function load(refresh) {
+    if (buildBlocker()) { updateBuildState(); return; }
     const token = ++_loadToken;
     const t0 = Date.now();
     if (_timer) clearInterval(_timer);
-    const tick = () => setStatus(`<span class="fw-spin"></span>Building model · ${Math.round((Date.now() - t0) / 1000)}s
-        <span class="text-faint">(the first build after a collection reads every route table)</span>`);
+    const q = scopeQuery();
+    // Short builds (a cached model) skip the modal so it doesn't flash.
+    let shown = false;
+    const tick = () => {
+        const sec = Math.round((Date.now() - t0) / 1000);
+        if (!shown && Date.now() - t0 > 400) { openModal(t0, refresh); shown = true; }
+        const el = document.getElementById('fw-modal-time');
+        if (el) el.textContent = `${sec}s`;
+        setStatus(`<span class="fw-spin"></span>Building model · ${sec}s`);
+    };
+    _timer = setInterval(tick, 250);
     tick();
-    _timer = setInterval(tick, 1000);
-    document.getElementById('fw-report').href = `/api/v1/forwarding/report?${scopeQuery()}`;
-    document.getElementById('fw-csv').href = `/api/v1/forwarding/pairs.csv?${scopeQuery()}`;
     try {
         const data = await api.forwarding.matrix(scopeQuery(refresh ? { refresh: 1 } : {}));
         if (token !== _loadToken) return;
+        // A different scope (sites, endpoints, destination, time) is a different
+        // model: the old pair and trace don't belong to it.
+        const strip = (x) => { const u = new URLSearchParams(x || ''); u.delete('refresh'); return u.toString(); };
+        if (_builtQuery !== null && strip(_builtQuery) !== strip(q)) clearTrace();
         _data = data;
+        _builtQuery = q;
+        document.getElementById('fw-report').href = `/api/v1/forwarding/report?${q}`;
+        document.getElementById('fw-csv').href = `/api/v1/forwarding/pairs.csv?${q}`;
         const c = data.cache || {};
         setStatus(`${c.cached ? 'Cached model' : 'Built'} · ${esc(c.built_at || '')}${c.cached ? '' : ` in ${c.build_seconds}s`}
             · ${esc(data.meta.as_of ? 'as of ' + data.meta.as_of : 'latest')}`);
+        document.getElementById('fw-empty').style.display = 'none';
+        document.getElementById('fw-results').style.display = '';
         renderAll();
     } catch (e) {
         if (token !== _loadToken) return;
         setStatus(`<span style="color:var(--red)">${esc(e.message)}</span>`);
     } finally {
-        if (token === _loadToken && _timer) { clearInterval(_timer); _timer = null; }
+        if (token === _loadToken) {
+            if (_timer) { clearInterval(_timer); _timer = null; }
+            closeModal();
+            updateBuildState();
+        }
     }
+}
+
+function clearTrace() {
+    _trace = '';
+    _pair = '';
+    document.getElementById('fw-dest').value = '';
+    document.getElementById('fw-src').value = '';
+    document.getElementById('fw-trace-out').innerHTML = '';
+    document.getElementById('fw-trace-status').textContent = '';
+    writeHash();
+}
+
+function renderCoverage() {
+    const m = _data.meta, el = document.getElementById('fw-cover');
+    const missing = m.no_dest_tors || [];
+    const shared = _data.tors.filter(t => t.unique === false).map(t => t.name);
+    const sc = m.scope || {};
+    const out = [];
+    if (missing.length) {
+        const hint = sc.dest === 'subnet'
+            ? ' Subnet mode needs a connected RFC 1918 subnet (/16–/29) that isn\'t on a loopback or management interface; point-to-point links and loopbacks don\'t count. Try <b>Dest: loopback /32</b>.'
+            : sc.dest === 'loopback' ? ' No /32 on a loopback interface in their route tables.' : '';
+        out.push(`<div><b>${missing.length} of ${missing.length + _data.tors.length} selected endpoints have no destination</b>
+            and are left out of the matrix: ${missing.map(devLink).join(', ')}.${hint}</div>`);
+    }
+    if (shared.length) {
+        out.push(`<div><b>${shared.length} destination${shared.length === 1 ? ' is' : 's are'} shared with another endpoint</b>
+            (${shared.map(n => `${devLink(n)} ${esc((_data.tors.find(t => t.name === n) || {}).subnet || '')}`).join(', ')}):
+            no subnet unique to them, so the probe can land on a neighbor and show as <i>elsewhere</i>.
+            ${sc.dest === 'subnet' ? 'Loopback /32 gives each its own.' : ''}</div>`);
+    }
+    el.innerHTML = out.join('');
+    el.style.display = out.length ? '' : 'none';
 }
 
 function renderAll() {
     renderCards();
+    renderCoverage();
     renderMatrix();
     renderQuality();
     renderSummary();
@@ -318,7 +650,8 @@ function renderAll() {
 function renderCards() {
     const m = _data.meta, st = m.status || {};
     const cards = [
-        ['Endpoints', m.tors], ['Directed pairs', m.pairs], ['Delivered', st.ok || 0, 'every ECMP branch'],
+        ['Endpoints', m.tors, (m.no_dest_tors || []).length ? `of ${m.tors + m.no_dest_tors.length} selected` : ''],
+        ['Directed pairs', m.pairs], ['Delivered', st.ok || 0, 'every ECMP branch'],
         ['Partial', st.partial || 0], ['Failed', st.fail || 0], ['Elsewhere', st.elsewhere || 0, 'delivered by another device'],
         ['Asymmetric', m.asymmetric, `${m.pairs ? Math.round(100 * m.asymmetric / m.pairs) : 0}% of pairs`],
         ['Path signatures', m.signatures],
@@ -464,7 +797,7 @@ function layersFromActions(actions, src) {
 }
 
 function summaryLine(p) {
-    return `${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} ECMP paths · ` +
+    return `${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} path${p.np === 1 ? '' : 's'} · ` +
         `first-hop fanout ${p.fanout}` +
         (p.dep ? ` · ${p.dep} device${p.dep === 1 ? '' : 's'} on default/aggregate (${esc(p.dep_devs.join(', '))})` : '');
 }
@@ -529,14 +862,30 @@ async function runTrace() {
     writeHash();
     st.innerHTML = '<span class="fw-spin"></span>Tracing…';
     try {
-        const t = await api.forwarding.trace(scopeQuery({ src, dest }));
+        // Trace against the model on screen, not controls changed since.
+        const q = new URLSearchParams(_builtQuery || scopeQuery());
+        q.set('src', src);
+        q.set('dest', dest);
+        const t = await api.forwarding.trace(q.toString());
         const m = t.model || {};
         st.textContent = m.one_off_build_seconds
             ? `address outside the endpoint subnets — loaded its routes in ${m.one_off_build_seconds}s`
             : 'from the cached model';
-        let h = `<div class="fw-sum"><b>${esc(t.src)} → ${esc(t.dest)}</b></div><div class="fw-sum">${summaryLine(t)}</div>`;
-        if (t.exits.length) h += `<div class="fw-sum">exits: ${esc(t.exits.join('; '))}</div>`;
-        h += layersHtml(t.layers.map(l => l.map(a => [a.device, a])));
+        const dir = (x, title) => {
+            let d = `<div class="fw-dir"><h4>${title}: ${devLink(x.src)} → ${esc(x.dest)}` +
+                (x.from_note ? ` <span class="text-faint" style="font-weight:400">(${esc(x.from_note)})</span>` : '') +
+                `</h4><div class="fw-sum">${summaryLine(x)}</div>`;
+            if (x.exits.length) d += `<div class="fw-sum">exits: ${esc(x.exits.join('; '))}</div>`;
+            return d + layersHtml(x.layers.map(l => l.map(a => [a.device, a]))) + '</div>';
+        };
+        let h = '';
+        if (t.reverse) {
+            h += t.sym
+                ? `<div class="fw-sum">Symmetric: both directions cross the same devices.</div>`
+                : `<div class="fw-sum"><b>Asymmetric.</b> Only forward: ${esc(t.only_fwd.join(', ') || 'none')} · only reverse: ${esc(t.only_rev.join(', ') || 'none')}</div>`;
+        }
+        h += dir(t, 'Forward');
+        h += t.reverse ? dir(t.reverse, 'Reverse') : `<div class="fw-sum text-faint">${esc(t.reverse_note || '')}</div>`;
         out.innerHTML = h;
     } catch (e) {
         st.textContent = '';
@@ -555,16 +904,26 @@ function renderQuality() {
             sk.stale.map(x => `${devLink(x.device)} ${x.minutes_behind}m`).join(', '));
     const pr = Object.entries(m.problems || {});
     if (pr.length) q.push(`<b>Route captures that can't be modeled</b>: ` + pr.map(([d, p]) => `${devLink(d)}: ${esc(p)}`).join('; '));
-    if ((m.no_dest_tors || []).length) q.push(`<b>Endpoints without a destination subnet</b>: ${m.no_dest_tors.map(devLink).join(', ')}`);
+    if ((m.no_dest_tors || []).length) {
+        const lb = (m.scope || {}).dest === 'subnet' ? ' <span class="text-faint">(routers and cores usually need Destination: loopback /32)</span>' : '';
+        q.push(`<b>Endpoints without a destination</b> (left out of the matrix): ${m.no_dest_tors.map(devLink).join(', ')}${lb}`);
+    }
     const amb = Object.entries(m.ambiguous_ips || {});
     if (amb.length) q.push(`<b>Addresses owned by more than one device</b>: ` + amb.map(([ip, o]) => `${esc(ip)} (${esc(o.join(', '))})`).join('; '));
+    const jn = Object.entries(m.junos_nh || {});
+    if (jn.length) {
+        const all = jn.filter(([, v]) => v.startsWith('all')), one = jn.filter(([, v]) => !v.startsWith('all'));
+        const fmt = (xs) => xs.map(([d, v]) => `${devLink(d)} <span class="text-faint">(${esc(v.replace(/^[^:]+:\s*/, ''))})</span>`).join(', ');
+        if (all.length) q.push(`<b>Junos, every next hop of the active path</b> (${all.length}): ${fmt(all)}`);
+        if (one.length) q.push(`<b>Junos, only the &gt; next hop</b> (${one.length}): ${fmt(one)}`);
+    }
     if ((m.excluded || []).length) q.push(`<b>Excluded</b>: ${esc(m.excluded.join(', '))}`);
     if (sk.newest) q.push(`<span class="text-faint">Route captures from ${esc(sk.oldest)} to ${esc(sk.newest)} UTC</span>`);
     q.push(`<span class="text-faint">Config: ${esc(m.config || '')}</span>`);
     document.getElementById('fw-quality').innerHTML = q.map(x => `<div>${x}</div>`).join('');
 }
 
-const SUM_COLS = [['tor', 'Endpoint'], ['site', 'Site'], ['subnet', 'Subnet'], ['out_ok', 'Out delivered'],
+const SUM_COLS = [['tor', 'Endpoint'], ['site', 'Site'], ['subnet', 'Destination'], ['out_ok', 'Out delivered'],
     ['in_ok', 'In delivered'], ['asym', 'Asymmetric'], ['fanout_min', 'Fanout min'], ['fanout_max', 'Fanout max'],
     ['single_homed_pairs', 'Single-uplink dests'], ['maxh', 'Max hops']];
 

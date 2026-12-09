@@ -9,26 +9,38 @@ fall back to DEFAULTS, so a user file only needs the settings it changes.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import yaml
 
 from netlapse.forwarding.normalize import parse_prefix
 
+DEST_SOURCES = ("unique_connected", "loopback", "list")
+
+# Junos next hops: auto (per device, from the stored config's
+# forwarding-table export), fib (only ">"), rib (every next hop of the active path).
+JUNOS_NH = ("auto", "fib", "rib")
+
+# UI/API names for destinations.source.
+DEST_MODES = {"subnet": "unique_connected", "loopback": "loopback", "list": "list"}
+
 DEFAULTS = {
-    "endpoints": {"roles": ["leaf"], "match": None},
+    "endpoints": {"roles": ["leaf"], "match": None, "platforms": [], "manufacturers": []},
     "exclude": {"roles": [], "match": r"^(oob|c\d+[a-z]?\.)|-lab\."},
     "destinations": {
         "source": "unique_connected",
         "within": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
         "min_plen": 16, "max_plen": 29, "interface": None, "host_offset": 10, "list": [],
+        "loopback_interface": r"^(lo\d*(\.\d+)?|loopback\d+)$",
     },
     "vrf": "default",
-    "fib_only": True,
-    "captures": {"routes": "routes", "lldp": "lldp", "addresses": ["ip_interfaces", "interfaces"]},
+    "junos_nh": "auto",
+    "captures": {"routes": "routes", "lldp": "lldp", "addresses": ["ip_interfaces", "interfaces"],
+                 "config": "config"},
     "stale_minutes": 120,
 }
 
@@ -47,10 +59,19 @@ def _rx(value: Optional[str]):
     return re.compile(value, re.I) if value else None
 
 
+def _slugs(values: Optional[Iterable[str]]) -> List[str]:
+    out = []
+    for v in values or []:
+        out.extend(x.strip().lower() for x in str(v).split(",") if x.strip())
+    return sorted(set(out))
+
+
 @dataclass
 class ForwardingConfig:
     endpoint_roles: List[str]
     endpoint_re: Optional[re.Pattern]
+    endpoint_platforms: List[str]
+    endpoint_manufacturers: List[str]
     exclude_roles: List[str]
     exclude_re: Optional[re.Pattern]
     dest_source: str
@@ -60,8 +81,10 @@ class ForwardingConfig:
     dest_if_re: Optional[re.Pattern]
     host_offset: int
     dest_list: List[dict]
+    loopback_if_re: Optional[re.Pattern]
     vrf: str
-    fib_only: bool
+    junos_nh: str             # auto | fib | rib
+    config_capture: str
     routes_capture: str
     lldp_capture: str
     address_captures: List[str]
@@ -71,16 +94,24 @@ class ForwardingConfig:
 
     @classmethod
     def from_dict(cls, data: Optional[dict], source_path: str = "") -> "ForwardingConfig":
-        d = _merge(DEFAULTS, (data or {}).get("forwarding", data or {}))
+        user = (data or {}).get("forwarding", data or {}) or {}
+        d = _merge(DEFAULTS, user)
+        # fib_only (before junos_nh) still works: true = fib, false = rib.
+        if "junos_nh" not in user and isinstance(user.get("fib_only"), bool):
+            d["junos_nh"] = "fib" if user["fib_only"] else "rib"
+        if str(d["junos_nh"]).lower() not in JUNOS_NH:
+            raise ValueError("forwarding.junos_nh must be one of: " + ", ".join(JUNOS_NH))
         within = [parse_prefix(p) for p in d["destinations"]["within"]]
         bad = [p for p, w in zip(d["destinations"]["within"], within) if w is None]
         if bad:
             raise ValueError(f"forwarding.destinations.within: not IPv4 prefixes: {bad}")
-        if d["destinations"]["source"] not in ("unique_connected", "list"):
-            raise ValueError("forwarding.destinations.source must be unique_connected or list")
+        if d["destinations"]["source"] not in DEST_SOURCES:
+            raise ValueError("forwarding.destinations.source must be one of: " + ", ".join(DEST_SOURCES))
         return cls(
-            endpoint_roles=[r.lower() for r in d["endpoints"].get("roles") or []],
+            endpoint_roles=_slugs(d["endpoints"].get("roles")),
             endpoint_re=_rx(d["endpoints"].get("match")),
+            endpoint_platforms=_slugs(d["endpoints"].get("platforms")),
+            endpoint_manufacturers=_slugs(d["endpoints"].get("manufacturers")),
             exclude_roles=[r.lower() for r in d["exclude"].get("roles") or []],
             exclude_re=_rx(d["exclude"].get("match")),
             dest_source=d["destinations"]["source"],
@@ -90,8 +121,10 @@ class ForwardingConfig:
             dest_if_re=_rx(d["destinations"].get("interface")),
             host_offset=int(d["destinations"]["host_offset"]),
             dest_list=list(d["destinations"].get("list") or []),
+            loopback_if_re=_rx(d["destinations"].get("loopback_interface")),
             vrf=str(d["vrf"]),
-            fib_only=bool(d["fib_only"]),
+            junos_nh=str(d["junos_nh"]).lower(),
+            config_capture=d["captures"].get("config") or "config",
             routes_capture=d["captures"]["routes"],
             lldp_capture=d["captures"]["lldp"],
             address_captures=list(d["captures"]["addresses"] or []),
@@ -100,7 +133,55 @@ class ForwardingConfig:
             raw=d,
         )
 
+    def scoped(self, roles: Optional[Iterable[str]] = None, platforms: Optional[Iterable[str]] = None,
+               manufacturers: Optional[Iterable[str]] = None, dest: Optional[str] = None,
+               junos_nh: Optional[str] = None) -> "ForwardingConfig":
+        """A copy with the endpoint scope chosen per request (web UI, API, CLI).
+
+        roles replaces both endpoints.roles and endpoints.match: the caller
+        picked the endpoint set explicitly. platforms and manufacturers narrow
+        it. dest is subnet | loopback | list. junos_nh is auto (per device from
+        its config), fib (only next hops marked ">") or rib (every next hop of
+        the active path). exclude always applies.
+        """
+        changes = {}
+        roles = _slugs(roles)
+        if roles:
+            changes.update(endpoint_roles=roles, endpoint_re=None)
+        if platforms is not None and _slugs(platforms):
+            changes["endpoint_platforms"] = _slugs(platforms)
+        if manufacturers is not None and _slugs(manufacturers):
+            changes["endpoint_manufacturers"] = _slugs(manufacturers)
+        if dest:
+            src = DEST_MODES.get(dest.strip().lower())
+            if src is None:
+                raise ValueError(f"dest must be one of: {', '.join(DEST_MODES)}")
+            changes["dest_source"] = src
+        if junos_nh:
+            v = junos_nh.strip().lower()
+            if v not in JUNOS_NH:
+                raise ValueError("junos_nh must be one of: " + ", ".join(JUNOS_NH))
+            changes["junos_nh"] = v
+        return dataclasses.replace(self, **changes) if changes else self
+
+    def scope(self) -> dict:
+        """The endpoint scope in effect, for reports and the UI."""
+        mode = {v: k for k, v in DEST_MODES.items()}[self.dest_source]
+        return {"roles": list(self.endpoint_roles),
+                "match": self.endpoint_re.pattern if self.endpoint_re else None,
+                "platforms": list(self.endpoint_platforms),
+                "manufacturers": list(self.endpoint_manufacturers), "dest": mode,
+                "junos_nh": self.junos_nh}
+
     def is_endpoint(self, device: dict) -> bool:
+        if self.endpoint_platforms and (device.get("platform_slug") or "").lower() not in self.endpoint_platforms:
+            return False
+        if (self.endpoint_manufacturers
+                and (device.get("manufacturer_slug") or "").lower() not in self.endpoint_manufacturers):
+            return False
+        if not self.endpoint_roles and not self.endpoint_re:
+            # No role or name rule: a platform/manufacturer filter alone picks the set.
+            return bool(self.endpoint_platforms or self.endpoint_manufacturers)
         role = (device.get("role_slug") or "").lower()
         if self.endpoint_roles and role in self.endpoint_roles:
             return True

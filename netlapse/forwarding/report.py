@@ -125,10 +125,21 @@ const _keepFull = new Set(tors.map(t => t.replace(/\.[^.]+$/, ''))).size < tors.
 const short = n => _keepFull ? n : n.replace(/\.[^.]+$/, '');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+function scopeText(sc) {
+  if (!sc) return 'endpoints per forwarding.yaml';
+  const parts = [];
+  if ((sc.roles || []).length) parts.push(`roles ${sc.roles.join(', ')}`);
+  if (sc.match) parts.push(`name ~ ${sc.match}`);
+  if ((sc.platforms || []).length) parts.push(`platforms ${sc.platforms.join(', ')}`);
+  if ((sc.manufacturers || []).length) parts.push(`manufacturers ${sc.manufacturers.join(', ')}`);
+  return `Endpoints: ${parts.join(' · ') || 'none'} · destination ${sc.dest || 'subnet'}` +
+    (sc.junos_nh === 'rib' ? ' · Junos next hops: whole active path' : sc.junos_nh === 'fib' ? ' · Junos next hops: > only' : '');
+}
+
 // ---------- header + cards
 const m = D.meta;
 document.getElementById('meta').textContent =
-  `Sites: ${(m.sites || []).join(', ') || 'all'} · as of ${m.as_of || 'latest'} · newest route capture ${(m.skew && m.skew.newest) || '-'} · built ${m.built_at} · ${m.devices} devices modeled`;
+  `Sites: ${(m.sites || []).join(', ') || 'all'} · ${scopeText(m.scope)} · as of ${m.as_of || 'latest'} · newest route capture ${(m.skew && m.skew.newest) || '-'} · built ${m.built_at} · ${m.devices} devices modeled`;
 const st = m.status || {};
 const cards = [
   ['Endpoints', m.tors], ['Directed pairs', m.pairs], ['Delivered (all paths)', st.ok || 0],
@@ -259,7 +270,7 @@ function dirHtml(src, dst, title) {
   const p = P[src + '|' + dst];
   const L = layers(src, dst);
   let h = `<div class="dir"><h3>${esc(title)}: ${esc(src)} → ${esc(dst)}</h3>`;
-  h += `<div class="sum">${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} ECMP paths · first-hop fanout ${p.fanout}` +
+  h += `<div class="sum">${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} path${p.np === 1 ? '' : 's'} · first-hop fanout ${p.fanout}` +
        (p.dep ? ` · ${p.dep} devices forwarding on default/aggregate (${esc(p.dep_devs.join(', '))})` : '') + `</div>`;
   if (p.exits.length) h += `<div class="sum">exits: ${esc(p.exits.join('; '))}</div>`;
   h += '<div class="layers">' + L.map((layer, i) =>
@@ -313,7 +324,7 @@ document.getElementById('torsum').addEventListener('click', e => {
            sk.stale.map(x => `${esc(x.device)} ${x.minutes_behind}m`).join(', '));
   const pr = Object.entries(m.problems || {});
   if (pr.length) q.push(`<b>Route captures that can't be modeled</b>: ` + pr.map(([d, p]) => `${esc(d)}: ${esc(p)}`).join('; '));
-  if ((m.no_dest_tors || []).length) q.push(`<b>Endpoints without a destination subnet</b>: ${esc(m.no_dest_tors.join(', '))}`);
+  if ((m.no_dest_tors || []).length) q.push(`<b>Endpoints without a destination</b>: ${esc(m.no_dest_tors.join(', '))}`);
   const amb = Object.entries(m.ambiguous_ips || {});
   if (amb.length) q.push(`<b>Addresses owned by more than one device</b>: ` + amb.map(([ip, o]) => `${esc(ip)} (${esc(o.join(', '))})`).join('; '));
   if ((m.excluded || []).length) q.push(`<b>Excluded</b>: ${esc(m.excluded.join(', '))}`);

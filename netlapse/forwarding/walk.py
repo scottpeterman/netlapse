@@ -175,9 +175,55 @@ def build_matrix(model: ForwardingModel, progress: Optional[Callable[[str], None
         "no_dest_tors": sorted(n for n in model.endpoints if n not in model.destinations),
         "excluded": model.excluded, "problems": model.problems,
         "ambiguous_ips": model.ambiguous_ips(), "skew": model.capture_skew(),
-        "config": model.cfg.source_path,
+        "config": model.cfg.source_path, "scope": model.cfg.scope(),
+        "junos_nh": {n: s.route_info["junos_nh"] for n, s in sorted(model.by_node.items())
+                     if s.route_info.get("junos_nh")},
     }
     return MatrixResult(endpoints=eps, pairs=pairs, actions=per_dest, endpoint_summary=summary, meta=meta)
+
+
+def _own_prefix_len(model: ForwardingModel, dint: int, fallback: int) -> int:
+    best = -1
+    for st in model.by_node.values():
+        r = st.lpm.lookup(dint)
+        if r is not None and r[1] > best and r[2] != "drop":
+            best = r[1]
+    return best if best > 0 else fallback
+
+
+def return_address(model: ForwardingModel, src: str) -> Optional[str]:
+    """Where the reverse of a trace from `src` goes: the source endpoint's own
+    probe address when it has one, else an address the device owns."""
+    node = model.node_for_name(src)
+    if node is None:
+        return None
+    d = model.destinations.get(node)
+    return d.host if d else model.address_for(node)
+
+
+def trace_both(model: ForwardingModel, src: str, dest: str) -> dict:
+    """Forward trace plus the reverse: from where the forward path delivered
+    back to the source. With several delivering devices (anycast, a shared
+    segment) the reverse starts at the first and says so."""
+    out = trace(model, src, dest)
+    origin = out.get("dest_endpoint") or (out.get("delivered_at") or [None])[0]
+    back_to = return_address(model, src)
+    rev = None
+    if origin and back_to and origin != out["src"]:
+        rev = trace(model, origin, back_to)
+        rev["from_note"] = (f"from {origin}, one of {len(out['delivered_at'])} delivering devices"
+                            if len(out.get("delivered_at") or []) > 1 else "")
+        ends = {out["src"], origin}
+        fa, fb = set(out["reach"]) - ends, set(rev["reach"]) - ends
+        out["sym"] = fa == fb
+        out["only_fwd"] = sorted(fa - fb)
+        out["only_rev"] = sorted(fb - fa)
+    elif not origin:
+        out["reverse_note"] = "no reverse: the forward path didn't deliver anywhere"
+    elif not back_to:
+        out["reverse_note"] = f"no reverse: {out['src']} owns no known address"
+    out["reverse"] = rev
+    return out
 
 
 def trace(model: ForwardingModel, src: str, dest: str) -> dict:
@@ -194,17 +240,29 @@ def trace(model: ForwardingModel, src: str, dest: str) -> dict:
         d = model.destinations[dst_node]
         dint, dplen, label = ip2int(d.host), d.plen, f"{d.host} ({d.subnet} on {dst_node})"
     else:
-        pp = parse_prefix(dest if "/" in dest else f"{dest}/32")
+        named = None
+        if parse_prefix(dest if "/" in dest else f"{dest}/32") is None:
+            # A modeled device that isn't an endpoint: trace to an address it owns.
+            named = model.address_for(dest)
+            if named is None and model.node_for_name(dest) is not None:
+                raise ValueError(f"{dest} owns no known address (add the ip-interfaces capture)")
+        target = named or dest
+        pp = parse_prefix(target if "/" in target else f"{target}/32")
         if pp is None:
-            raise ValueError(f"not an IPv4 address, prefix or endpoint: {dest}")
+            raise ValueError(f"not an IPv4 address, prefix or device: {dest}")
         dint, dplen = pp
         if dplen < 32:
             dint += 1
-        label = dest
+        label = f"{named} ({model.node_for_name(dest)})" if named else dest
         for n, dd in model.destinations.items():
             if (dint & ((0xFFFFFFFF << (32 - dd.plen)) & 0xFFFFFFFF)) == dd.net:
                 dst_node, dplen = n, dd.plen
                 break
+        else:
+            # Not in an endpoint subnet: the destination's own prefix is the
+            # longest route any modeled device has for it. A hop matching that
+            # is "specific", a shorter one "aggregate", /0 "default".
+            dplen = _own_prefix_len(model, dint, dplen)
 
     # Transit tables only hold routes that can match the endpoint subnets and
     # the model's extra_destinations; build the model with the traced address

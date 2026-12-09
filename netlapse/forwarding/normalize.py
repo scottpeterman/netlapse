@@ -282,3 +282,59 @@ def owned_from_routes(routes: Iterable[Route]) -> List[str]:
             if not ip.startswith(NOT_OWNED_PREFIXES):
                 owned.add(ip)
     return sorted(owned)
+
+
+# ── Junos load balancing from the stored config ───────────────────────────
+#
+# `show route` marks one next hop ">" per route whether or not the box
+# load-balances. With `routing-options forwarding-table export P` where P has
+# `then load-balance ...`, the forwarding table holds every next hop of the
+# active path (a ulst); without it, only the ">" one. The config is the only
+# place the stored captures say which.
+
+_SET_EXPORT = re.compile(r"^set\s+(?:groups\s+(\S+)\s+)?(?:routing-instances\s+(\S+)\s+)?"
+                         r"routing-options\s+forwarding-table\s+export\s+(.+?)\s*$")
+_SET_LB = re.compile(r"^set\s+(?:groups\s+(\S+)\s+)?policy-options\s+policy-statement\s+(\S+)\s+.*\bthen\s+load-balance\b")
+_SET_APPLY = re.compile(r"^set\s+apply-groups\s+(.+?)\s*$")
+
+
+def _names(value: str) -> List[str]:
+    return [x.strip('"') for x in value.strip().strip("[]").split() if x.strip('"')]
+
+
+def junos_load_balances(config_text: Optional[str], vrf: str = "default") -> Tuple[Optional[bool], str]:
+    """(load-balances?, why) from a Junos `show configuration | display set`.
+
+    None when there's no config or it isn't in set form. A policy applied
+    through a configuration group counts when that group is applied at the top.
+    """
+    if not config_text:
+        return None, "no stored config"
+    lines = [ln.strip() for ln in config_text.splitlines() if ln.strip().startswith("set ")]
+    if not lines:
+        return None, "stored config isn't in display-set form"
+    applied = set()
+    for ln in lines:
+        m = _SET_APPLY.match(ln)
+        if m:
+            applied.update(_names(m.group(1)))
+    want_ri = None if vrf in ("default", "", None) else vrf
+    exports: List[str] = []
+    lb_policies = set()
+    for ln in lines:
+        m = _SET_EXPORT.match(ln)
+        if m:
+            group, ri, pols = m.group(1), m.group(2), m.group(3)
+            if (group is None or group in applied) and ri == want_ri:
+                exports.extend(_names(pols))
+            continue
+        m = _SET_LB.match(ln)
+        if m and (m.group(1) is None or m.group(1) in applied):
+            lb_policies.add(m.group(2))
+    where = "routing-options" if want_ri is None else f"routing-instances {vrf} routing-options"
+    if not exports:
+        return False, f"no {where} forwarding-table export"
+    hit = [p for p in exports if p in lb_policies]
+    if hit:
+        return True, f"forwarding-table export {hit[0]} (load-balance)"
+    return False, f"forwarding-table export {' '.join(exports)} has no load-balance"

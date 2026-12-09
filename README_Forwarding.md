@@ -5,7 +5,7 @@ The forwarding model answers "how does A reach B" from stored captures. It reads
 Two uses:
 
 - **trace**: an offline fibtrace from one device to an address, prefix or endpoint.
-- **matrix**: every endpoint (leaf/TOR) to every other endpoint, both directions, with an HTML heatmap, CSV and JSON.
+- **matrix**: every endpoint to every other endpoint, both directions, with an HTML heatmap, CSV and JSON. Endpoints are leaf/TOR switches by default; pick any DCIM role (edges, cores, spines) per build.
 
 Both are in the web UI under **Forwarding** (next to Topology), in the API, and on the CLI.
 
@@ -15,7 +15,11 @@ The screenshots on this page come from the synthetic demo network in `tools/demo
 
 ## Web view
 
-`#/forwarding` builds the matrix for the selected sites, latest or as of a UTC time. Sites, time, color mode, selected pair and trace are in the URL, so any view below can be bookmarked or shared.
+`#/forwarding` builds the matrix for the selected sites, latest or as of a UTC time. Nothing is built until a site is picked: a model over every site reads every route table and is rarely the question. A build that takes more than a moment shows a dialog with its scope and elapsed time; **Cancel** stops waiting, while the server finishes the build and caches it, so the next Build returns at once. Changing a site, role or filter after a build doesn't rebuild on its own: the hint line says *selection changed* until you press Build.
+
+**Endpoints** are picked from the DCIM roles present in the selected sites (with device counts), optionally narrowed to one platform or manufacturer: the same slugs as Admin > Reference Data. The default selection is `forwarding.yaml` (role `leaf`). **Destination** is each endpoint's own subnet (leafs/TORs) or its **loopback /32** (routers, edges, cores, spines: their connected subnets are /30–/31 links or public transit, so subnet mode finds nothing for them and they land under *Endpoints without a destination*). For edge-to-edge, pick the edges' role and Destination: loopback /32. When some selected endpoints end up without a destination, or with one shared with another endpoint (a subnet on both aggs of a pair shows up as *elsewhere*), a note above the matrix names them, and the Endpoints card reads *N of M selected*. A build with different sites, endpoints, destination or time clears the selected pair and the trace.
+
+Sites, endpoint roles, platform, manufacturer, destination, time, color mode, selected pair and trace are in the URL, so any view below can be bookmarked or shared; a link that names a site builds when opened.
 
 ![Walkthrough: switching the matrix between status, asymmetry and fanout coloring, opening a cross-site pair, then tracing into a black hole](https://raw.githubusercontent.com/scottpeterman/netlapse/refs/heads/main/screenshots/forwarding/forwarding_walkthrough.gif)
 
@@ -31,7 +35,7 @@ The screenshots on this page come from the synthetic demo network in `tools/demo
 
 ![Matrix colored by fanout as of two days earlier: leaf07.den1 and leaf08.den1 rows are blue, only the Junos pod and leaf20.den2 are orange](https://raw.githubusercontent.com/scottpeterman/netlapse/refs/heads/main/screenshots/forwarding/forwarding_fanout_as_of.png)
 
-**Trace.** An offline fibtrace from any modeled device to an endpoint name, an address or a prefix. A trace to an endpoint, or to any address inside an endpoint subnet, answers from the cached model; anything else loads that address's covering routes first.
+**Trace.** An offline fibtrace from any modeled device to an endpoint name, any other modeled device's name (traced to its primary address when it owns it, else its loopback), an address or a prefix. A device always accepts a packet addressed to itself, even when its route table only shows the connected /31. Every trace shows both directions: the reverse starts where the forward path delivered and goes back to the source's own probe address (an endpoint's subnet host) or, for any other device, its primary or loopback address. Asymmetry is called out the same way as in the pair view. For an address outside the endpoint subnets, *specific* means the hop matched the longest route any modeled device has for it. A trace to an endpoint, or to any address inside an endpoint subnet, answers from the cached model; anything else loads that address's covering routes first.
 
 ![Trace from leaf03.den1 to 10.20.12.10: both spines and core1 forward on aggregates, core2 matches its 10.20.0.0/16 Reject aggregate and the trace ends in blackhole](https://raw.githubusercontent.com/scottpeterman/netlapse/refs/heads/main/screenshots/forwarding/forwarding_trace_blackhole.png)
 
@@ -57,19 +61,24 @@ The view follows the app theme:
 
 | Endpoint | |
 |---|---|
+| `GET /api/v1/forwarding/options?site=a,b` | roles, platforms and manufacturers present (active, not excluded) with counts, plus the `forwarding.yaml` defaults |
 | `GET /api/v1/forwarding/matrix?site=a,b&as_of=&refresh=1` | matrix JSON plus `cache` info |
 | `GET /api/v1/forwarding/trace?src=&dest=&site=&as_of=` | offline trace with per-hop layers |
 | `GET /api/v1/forwarding/check?site=&as_of=` | per-device readiness |
 | `GET /api/v1/forwarding/report?site=&as_of=` | the standalone HTML report |
 | `GET /api/v1/forwarding/pairs.csv?site=&as_of=` | one row per directed pair |
 
-The model is built once per (sites, as_of) and cached. For "latest" the cache key includes the modification time of every in-scope route, LLDP and address capture, so the first request after a collection run rebuilds and the rest reuse it; `refresh=1` forces a rebuild. A trace to an endpoint or any address inside an endpoint subnet uses the cached model. A trace to anything else (a transit prefix, an Internet address) loads that address's covering routes in a one-off model, which takes about as long as a cold build.
+Every endpoint but `options` takes the endpoint scope: `roles=a,b`, `platforms=a,b`, `manufacturers=a,b`, `dest_mode=subnet|loopback|list`. Empty means `forwarding.yaml` as written; `roles` replaces both `endpoints.roles` and `endpoints.match`, platforms and manufacturers narrow. Without `site` the API still models every site (the CLI and MCP rely on it); only the web view requires one.
+
+The model is built once per (sites, endpoint scope, as_of) and cached. For "latest" the cache key includes the modification time of every in-scope route, LLDP and address capture, so the first request after a collection run rebuilds and the rest reuse it; `refresh=1` forces a rebuild. A trace to an endpoint or any address inside an endpoint subnet uses the cached model. A trace to anything else (a transit prefix, an Internet address) loads that address's covering routes in a one-off model, which takes about as long as a cold build.
 
 ```
 netlapse forwarding check --site iad1
 netlapse forwarding trace tor424.iad2 10.7.22.10
 netlapse forwarding matrix --site iad1 --site iad2 --out-dir forwarding_out
 netlapse forwarding matrix --as-of 2026-11-20T12:00:00Z --out-dir before
+netlapse forwarding matrix --site iad1 --role router --dest loopback --out-dir edges
+netlapse forwarding check --site fra1 --role leaf --manufacturer arista
 ```
 
 ## What the model needs
@@ -113,11 +122,11 @@ Anything else is an **exit**: transit, unmanaged gear, a device outside the sele
 
 Configured in `forwarding.yaml` (definitions directory, next to captures.yaml; the packaged copy documents every key). Defaults:
 
-- **Endpoints**: DCIM role `leaf` (roles.yaml maps `tor*` and `leaf*` to it).
+- **Endpoints**: DCIM role `leaf` (roles.yaml maps `tor*` and `leaf*` to it). `endpoints.platforms` / `endpoints.manufacturers` narrow it. The web UI, API and CLI override this per build.
 - **Excluded**: hostnames matching `^(oob|c\d+[a-z]?\.)|-lab\.` (OOB switches, console servers, lab gear). Only active devices are considered.
-- **Destination per endpoint**: its largest connected subnet inside RFC 1918, /16 to /29, that no other endpoint also has. A subnet on many endpoints is a shared management or OOB segment, not that endpoint's own. `interface: '^(irb\.500|Vlan500)$'` pins it to a naming convention; `source: list` takes an explicit list. The probed host is subnet + 10.
+- **Destination per endpoint**: its largest connected subnet inside RFC 1918, /16 to /29, that no other endpoint also has. A subnet on many endpoints is a shared management or OOB segment, not that endpoint's own. `interface: '^(irb\.500|Vlan500)$'` pins it to a naming convention; `source: list` takes an explicit list. The probed host is subnet + 10. `source: loopback` (or `--dest loopback`, Destination: loopback /32 in the UI) takes a /32 on a loopback interface instead (`loopback_interface`, default `lo0.0`, `Loopback0`, `loopback0` and the like), the device's primary address first when it's one of them; that's the mode for routers, edges, cores and spines.
 
-Transit devices keep only the routes that could be the longest match for some destination, so a 300k-route edge costs a few dozen routes in memory.
+Every device, endpoints included, keeps only the routes that could be the longest match for some destination, so a 300k-route edge costs a few dozen routes in memory. Endpoint route tables over 50,000 routes (an edge with a full table) are read a second time after destinations are picked rather than held, so several full-table endpoints are never in memory at once.
 
 ## Reading the results
 
@@ -141,7 +150,7 @@ Per hop, the match class says what the device forwarded on: **specific** (the de
 - **IPv4, one VRF** at a time (`vrf:` in forwarding.yaml, default `default`).
 - **Routing, not policy**: PBR, filter-based forwarding and ACLs aren't modeled.
 - **Overlays** (VXLAN/EVPN, GRE) are terminals: the model has no VTEP-to-device mapping.
-- **Junos ECMP**: with `fib_only: true` (default) only next hops marked `>` count, which is what's installed without a load-balance export policy.
+- **Junos ECMP**: `show route` marks one next hop `>` per route even when the box installs every next hop of the active (`*`) path: with `routing-options forwarding-table export P` and `P` doing `then load-balance per-packet`, `show route forwarding-table` shows a `ulst` of all of them while `show route` still marks one. So the `>` can't say whether a box load-balances; its config can. `junos_nh: auto` (default; **Junos NH: auto from config** in the UI) reads each Junos device's stored `config` capture: a forwarding-table export whose policy load-balances means every next hop of the active path counts, otherwise only the `>` one (also when no config is stored). Routing instances use their own `forwarding-table export`; a policy applied through a configuration group counts when the group is applied. `fib` / `rib` force one or the other everywhere (`junos_nh=` in the API, `--junos-nh` on the CLI; `fib_only: true|false` in an older forwarding.yaml means the same). The Data quality card lists which mode each Junos device got and why, and `netlapse forwarding check` prints it.
 - **Capture skew**: devices are collected at different times. The report lists route captures more than `stale_minutes` behind the newest, because a model straddling a change window can show a half-finished state.
 
 ## Demo network and screenshots

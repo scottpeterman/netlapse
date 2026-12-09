@@ -10,7 +10,15 @@
 #
 # ── Endpoints ───────────────────────────────────────────────────────────────
 # Devices that originate and receive traffic in the matrix — usually leaf/TOR
-# switches. Selected by DCIM role slug and/or a hostname regex (either match).
+# switches. Selected by DCIM role slug and/or a hostname regex (either match),
+# then narrowed by platform and/or manufacturer slug when those are set. With
+# no roles and no match, a platform/manufacturer list alone picks the set.
+# Slugs are the DCIM reference slugs (Admin > Reference Data).
+#
+# This is the DEFAULT scope. The web UI, API (roles=, platforms=,
+# manufacturers=, dest_mode=) and CLI (--role, --platform, --manufacturer,
+# --dest) pick another per request; a role picked there replaces both
+# `roles` and `match` here.
 #
 # ── Exclusions ──────────────────────────────────────────────────────────────
 # Devices left out of the model entirely: OOB switches, console servers, lab
@@ -25,16 +33,32 @@
 #                              mgmt/OOB VLAN, not that endpoint's own). Largest
 #                              wins. `interface` (regex) narrows the choice,
 #                              e.g. '^(irb\.500|Vlan500)$'.
+#   source: loopback           a /32 on a loopback interface (loopback_interface
+#                              regex): for routers, edges, cores and spines, whose
+#                              connected subnets are /30-/31 links or public
+#                              transit. The device's primary_ip4 wins when it is
+#                              one of them, then the lowest-named interface.
+#                              `within` and the plen limits don't apply.
 #   source: list               explicit `list:` of {device, prefix}.
-# The probed host is subnet + host_offset.
+# The probed host is subnet + host_offset (a /32 is probed as itself).
 #
 # ── Captures ────────────────────────────────────────────────────────────────
 # capture_type names (captures.yaml `capture_type`, not the capture slug).
 # `addresses` is tried in order; every listed capture that exists is used.
 #
-# Junos: fib_only uses only next hops marked ">" (installed in the forwarding
-# table). Without a load-balance export policy that is one next hop even when
-# the RIB lists several — which is what the box actually forwards on.
+# ── Junos next hops ─────────────────────────────────────────────────────────
+# `show route` marks one next hop ">" per route even when the box installs all
+# of them: with `routing-options forwarding-table export P` and P doing
+# `then load-balance per-packet`, the forwarding table holds every next hop of
+# the active (*) path. So ">" alone can't say whether a box does ECMP.
+#   junos_nh: auto   per device, from its stored config (captures.config): a
+#                    forwarding-table export whose policy load-balances = every
+#                    next hop of the active path; otherwise only ">". No stored
+#                    config = only ">". Routing instances use their own export.
+#   junos_nh: fib    only ">" on every Junos device
+#   junos_nh: rib    every next hop of the active path on every Junos device
+# The older `fib_only: true|false` still works (= fib | rib) when junos_nh is
+# absent. The web UI, API (junos_nh=) and CLI (--junos-nh) override per build.
 
 version: 1
 
@@ -42,6 +66,8 @@ forwarding:
   endpoints:
     roles: [leaf]
     match: null
+    platforms: []
+    manufacturers: []
 
   exclude:
     roles: []
@@ -55,14 +81,17 @@ forwarding:
     interface: null
     host_offset: 10
     list: []
+    loopback_interface: '^(lo\d*(\.\d+)?|loopback\d+)$'
+
 
   vrf: default
-  fib_only: true
+  junos_nh: auto
 
   captures:
     routes: routes
     lldp: lldp
     addresses: [ip_interfaces, interfaces]
+    config: config
 
   # Devices whose route capture is this much older than the newest one are
   # flagged in the report: a mixed-age model can show a half-finished change.

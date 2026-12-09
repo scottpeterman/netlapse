@@ -9,7 +9,10 @@ import logging
 import time
 from typing import Optional, List
 
+import json
+
 from fastapi import Body, APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from netlapse import __version__
@@ -290,8 +293,17 @@ def latest_snapshot(
     request: Request,
     device_id: int,
     capture_type: str = "config",
+    include: str = Query("raw,parsed", description="raw, parsed or both (comma-separated)"),
 ):
-    """Get the most recent snapshot (raw + parsed)."""
+    """Get the most recent snapshot (raw + parsed).
+
+    include=parsed leaves out the raw text and include=raw the parsed records:
+    a 47k-route table is ~12 MB of each, and each tab only shows one. The
+    metadata (command, template, collected_at) comes either way.
+    """
+    parts = {x.strip().lower() for x in (include or "").split(",") if x.strip()} or {"raw", "parsed"}
+    if not parts <= {"raw", "parsed"}:
+        raise HTTPException(status_code=400, detail="include takes raw, parsed or both")
     db = request.app.state.db
     storage = request.app.state.storage
 
@@ -305,19 +317,22 @@ def latest_snapshot(
     if not snapshot:
         raise HTTPException(status_code=404, detail="no snapshots found")
 
-    return {
+    body = {
         "device": snapshot.device,
         "site": snapshot.site,
         "capture_type": snapshot.capture_type,
         "command": snapshot.command,
-        "raw_text": snapshot.raw_text,
-        "parsed_data": snapshot.parsed_data,
+        "raw_text": snapshot.raw_text if "raw" in parts else None,
+        "parsed_data": snapshot.parsed_data if "parsed" in parts else None,
+        "has_parsed": bool(snapshot.parsed_data and snapshot.parsed_data.get("records")),
         "collected_at": (
             snapshot.collected_at.isoformat() if snapshot.collected_at else None
         ),
         "template_name": snapshot.template_name,
         "template_score": snapshot.template_score,
     }
+    # Plain JSON already: skip FastAPI's per-value encoder (~0.7 s on 47k records).
+    return Response(json.dumps(body, default=str), media_type="application/json")
 
 
 @router.get("/devices/{device_id}/snapshots/{commit_sha}")

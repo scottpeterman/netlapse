@@ -2,7 +2,10 @@
 Model cache for the API.
 
 Building a model reads every in-scope device's route table, so it's done once
-per (sites, as_of) and reused until something it was built from changes:
+per (sites, endpoint scope, as_of) and reused until something it was built
+from changes. The endpoint scope is the per-request choice of roles,
+platforms, manufacturers and destination mode (ForwardingConfig.scoped); an
+empty scope means forwarding.yaml as written.
 
   latest   the signature is the mtime of every in-scope device's route, LLDP
            and address capture, plus forwarding.yaml and the DCIM device set.
@@ -27,7 +30,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from netlapse.forwarding.config import ForwardingConfig, load_forwarding_config
 from netlapse.forwarding.model import ForwardingModel
-from netlapse.forwarding.walk import build_matrix, trace
+from netlapse.forwarding.walk import build_matrix, return_address, trace, trace_both
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,27 @@ class ForwardingService:
         return load_forwarding_config(self.config_path, self.app_config)
 
     @staticmethod
+    def norm_scope(scope: Optional[dict]) -> Tuple[Tuple[str, object], ...]:
+        """Hashable, order-independent scope: (key, value) with empty values dropped."""
+        out = []
+        for k in ("roles", "platforms", "manufacturers"):
+            vals = sorted({x.strip().lower() for v in (scope or {}).get(k) or []
+                           for x in str(v).split(",") if x.strip()})
+            if vals:
+                out.append((k, tuple(vals)))
+        for k in ("dest", "junos_nh"):
+            v = ((scope or {}).get(k) or "").strip().lower()
+            if v:
+                out.append((k, v))
+        return tuple(out)
+
+    def scoped_config(self, scope_t: Tuple[Tuple[str, object], ...] = ()) -> ForwardingConfig:
+        sc = dict(scope_t)
+        return self.config().scoped(roles=sc.get("roles"), platforms=sc.get("platforms"),
+                                    manufacturers=sc.get("manufacturers"), dest=sc.get("dest"),
+                                    junos_nh=sc.get("junos_nh"))
+
+    @staticmethod
     def _norm_sites(sites: Optional[Iterable[str]]) -> Tuple[str, ...]:
         out = set()
         for s in sites or []:
@@ -70,7 +94,8 @@ class ForwardingService:
 
     def _signature(self, devices: List[dict], sites: Tuple[str, ...], cfg: ForwardingConfig,
                    as_of: Optional[datetime]) -> tuple:
-        dev_sig = tuple(sorted((d["id"], d["name"], d.get("site_slug"), d.get("role_slug"))
+        dev_sig = tuple(sorted((d["id"], d["name"], d.get("site_slug"), d.get("role_slug"),
+                                d.get("platform_slug"), d.get("manufacturer_slug"))
                                for d in devices if not sites or d.get("site_slug") in sites))
         cfg_mtime = 0.0
         if cfg.source_path and Path(cfg.source_path).is_file():
@@ -79,6 +104,8 @@ class ForwardingService:
             return ("as_of", as_of.isoformat(), dev_sig, cfg.source_path, cfg_mtime)
         base = Path(self.storage.base_path)
         caps = [cfg.routes_capture, cfg.lldp_capture] + list(cfg.address_captures)
+        if cfg.junos_nh == "auto":
+            caps.append(cfg.config_capture)
         mt = []
         for d in devices:
             if sites and d.get("site_slug") not in sites:
@@ -101,34 +128,78 @@ class ForwardingService:
 
     # ── public ───────────────────────────────────────────────────────────
 
-    def matrix(self, sites=None, as_of: Optional[datetime] = None, refresh: bool = False) -> Tuple[dict, dict]:
-        """(matrix dict, cache info). Builds or reuses the model for (sites, as_of)."""
-        entry, cached = self._get(sites, as_of, refresh)
+    def matrix(self, sites=None, as_of: Optional[datetime] = None, refresh: bool = False,
+               scope: Optional[dict] = None) -> Tuple[dict, dict]:
+        """(matrix dict, cache info). Builds or reuses the model for (sites, scope, as_of)."""
+        entry, cached = self._get(sites, as_of, refresh, scope)
         info = {"cached": cached, "built_at": entry.built_at, "build_seconds": round(entry.seconds, 2)}
         return entry.data, info
 
-    def model(self, sites=None, as_of: Optional[datetime] = None) -> ForwardingModel:
-        return self._get(sites, as_of, False)[0].model
+    def model(self, sites=None, as_of: Optional[datetime] = None, scope: Optional[dict] = None) -> ForwardingModel:
+        return self._get(sites, as_of, False, scope)[0].model
 
-    def trace(self, src: str, dest: str, sites=None, as_of: Optional[datetime] = None) -> dict:
-        """Offline trace. Uses the cached model when it can answer exactly; else a one-off model."""
-        entry, cached = self._get(sites, as_of, False)
+    def trace(self, src: str, dest: str, sites=None, as_of: Optional[datetime] = None,
+              scope: Optional[dict] = None) -> dict:
+        """Offline trace, both directions. Uses the cached model when it can
+        answer exactly; else one one-off model covering both directions."""
+        entry, cached = self._get(sites, as_of, False, scope)
         model = entry.model
-        exact = model.node_for_name(dest) in model.destinations or model.covers(dest)
-        built = False
+        if model.node_for_name(src) is None:
+            raise KeyError(f"unknown or excluded device: {src}")
+        fwd_target = dest
+        if model.node_for_name(dest) is not None and model.node_for_name(dest) not in model.destinations:
+            fwd_target = model.address_for(dest) or dest     # non-endpoint device: its own address
+        back_to = return_address(model, src)
+        targets = [t for t in (fwd_target, back_to) if t]
+        exact = all(model.node_for_name(t) in model.destinations or model.covers(t) for t in targets)
+        one_off = None
         if not exact:
             from netlapse.topology.history import CaptureReader
             t0 = time.monotonic()
-            model = ForwardingModel(self.devices_fn(), CaptureReader(self.storage, as_of), self.config(),
-                                    sites=self._norm_sites(sites), extra_destinations=[dest])
-            built = round(time.monotonic() - t0, 2)
-        out = trace(model, src, dest)
-        out["model"] = {"cached": cached and not built, "one_off_build_seconds": built or None,
+            model = ForwardingModel(self.devices_fn(), CaptureReader(self.storage, as_of),
+                                    self.scoped_config(self.norm_scope(scope)),
+                                    sites=self._norm_sites(sites), extra_destinations=targets)
+            one_off = round(time.monotonic() - t0, 2)
+        out = trace_both(model, src, dest)
+        out["model"] = {"cached": cached and one_off is None, "one_off_build_seconds": one_off,
                         "built_at": entry.built_at}
         return out
 
-    def check(self, sites=None, as_of: Optional[datetime] = None) -> dict:
-        model = self.model(sites, as_of)
+    def options(self, sites=None) -> dict:
+        """Roles, platforms and manufacturers present in the sites, for picking endpoints.
+
+        Counted over active devices that forwarding.yaml doesn't exclude, so
+        every choice offered can actually produce endpoints. Slugs are the DCIM
+        reference slugs (Admin > Reference Data).
+        """
+        cfg = self.config()
+        sites_t = self._norm_sites(sites)
+        devs = [d for d in self.devices_fn()
+                if (not sites_t or d.get("site_slug") in sites_t) and not cfg.is_excluded(d)]
+
+        def tally(slug_key, name_key):
+            acc: Dict[str, dict] = {}
+            for d in devs:
+                slug = (d.get(slug_key) or "").lower()
+                if not slug:
+                    continue
+                row = acc.setdefault(slug, {"slug": slug, "name": d.get(name_key) or slug, "devices": 0})
+                row["devices"] += 1
+            return sorted(acc.values(), key=lambda r: r["slug"])
+
+        return {
+            "sites": list(sites_t),
+            "devices": len(devs),
+            "roles": tally("role_slug", "role_name"),
+            "platforms": tally("platform_slug", "platform_name"),
+            "manufacturers": tally("manufacturer_slug", "manufacturer_name"),
+            "defaults": cfg.scope(),
+            "default_endpoints": sum(1 for d in devs if cfg.is_endpoint(d)),
+            "config": cfg.source_path,
+        }
+
+    def check(self, sites=None, as_of: Optional[datetime] = None, scope: Optional[dict] = None) -> dict:
+        model = self.model(sites, as_of, scope)
         rows = []
         for node in sorted(model.by_node, key=lambda n: (model.site_of(n), n)):
             st = model.by_node[node]
@@ -143,6 +214,7 @@ class ForwardingService:
                 "destination": ({"subnet": d.subnet, "interface": d.interface, "unique": d.unique}
                                 if d else None),
                 "problem": st.route_info.get("problem") or "",
+                "junos_nh": st.route_info.get("junos_nh") or "",
             })
         return {"devices": rows, "excluded": model.excluded, "config": model.cfg.source_path}
 
@@ -152,14 +224,15 @@ class ForwardingService:
 
     # ── internals ────────────────────────────────────────────────────────
 
-    def _get(self, sites, as_of, refresh) -> Tuple[_Entry, bool]:
+    def _get(self, sites, as_of, refresh, scope=None) -> Tuple[_Entry, bool]:
         from netlapse.topology.history import CaptureReader
 
         sites_t = self._norm_sites(sites)
-        key = (sites_t, as_of.isoformat() if as_of else None)
+        scope_t = self.norm_scope(scope)
+        key = (sites_t, scope_t, as_of.isoformat() if as_of else None)
         with self._lock_for(key):
             devices = self.devices_fn()
-            cfg = self.config()
+            cfg = self.scoped_config(scope_t)
             sig = self._signature(devices, sites_t, cfg, as_of)
             with self._guard:
                 entry = self._entries.get(key)
@@ -173,8 +246,9 @@ class ForwardingService:
             result.meta["built_at"] = built_at
             data = result.to_dict(model)
             entry = _Entry(sig, model, data, built_at, time.monotonic() - t0)
-            logger.info("forwarding model built for sites=%s as_of=%s in %.1fs (%d endpoints)",
-                        ",".join(sites_t) or "all", key[1] or "latest", entry.seconds, len(result.endpoints))
+            logger.info("forwarding model built for sites=%s scope=%s as_of=%s in %.1fs (%d endpoints)",
+                        ",".join(sites_t) or "all", dict(scope_t) or "forwarding.yaml", key[2] or "latest",
+                        entry.seconds, len(result.endpoints))
             with self._guard:
                 self._entries[key] = entry
                 self._entries.move_to_end(key)
