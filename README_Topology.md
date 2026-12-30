@@ -75,6 +75,10 @@ Unmanaged neighbors sit in the site of the device that hears them. With sites
 selected, the boxes show those sites plus the devices one link away, grouped
 by their own site. Force layout uses cytoscape's compound handling.
 
+## Device icons
+
+Each device gets one of the Cisco topology icons Secure Cartography uses, on its vendor's color. The model from its `version` or `inventory` capture picks the icon (a DCS-7280 and a DCS-7050 look different); without a model or for one that isn't listed, the DCIM role does, then the platform. The tables are in `netlapse/topology/icons.py`. Exported `map.json` files now carry the model, so SC2 can use it too.
+
 ## Saved layouts
 
 Drag devices (or whole site boxes) where you want them and click **Save

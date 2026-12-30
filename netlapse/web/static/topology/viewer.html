@@ -928,7 +928,7 @@ const TopologyViewer = {
                     os_version: details.os_version || '',
                     vendor: details.vendor || '',
                     metadata: details.metadata || {},
-                    icon: details.icon || this.getIconForPlatform(details.platform),
+                    icon: details.icon || this.getIconFile(details.metadata) || this.getIconForPlatform(details.platform),
                     discovered: true,
                     vendorColor: this.getVendorColor(details.platform, deviceName),
                     vendorFill: this.getVendorFill(details.platform, deviceName)
@@ -1064,6 +1064,13 @@ const TopologyViewer = {
                 <text x="24" y="28" text-anchor="middle" fill="#ff6b6b" font-size="16" font-weight="bold">?</text>
             </svg>
         `);
+    },
+
+    // Netlapse names the icon (netlapse/topology/icons.py). Resolved to a full
+    // URL so it also loads from an exported or embedded copy of the graph.
+    getIconFile(metadata) {
+        const name = metadata && metadata.icon;
+        return name ? new URL('icons/' + encodeURIComponent(name), document.baseURI).href : '';
     },
 
     getIconForPlatform(platform) {

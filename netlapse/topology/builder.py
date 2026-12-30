@@ -37,7 +37,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from netlapse.topology.hardware import device_model
 from netlapse.topology.history import CaptureReader
+from netlapse.topology.icons import icon_for
 from netlapse.topology.lldp import NeighborClaim, normalize_records, records_from_envelope
 from netlapse.topology.names import (
     NameResolver, description_key, display_interface, interface_key, usable_port,
@@ -432,9 +434,12 @@ def _node_details(d, nid, reader: CaptureReader, has_lldp, lldp_when, neighbor_r
         if reader.has(site, name, capture):
             ssh[key] = f"{capture}.txt"
     when = lldp_when.get(nid)
+    platform = d.get("platform_name") or d.get("platform_slug") or ""
+    model = device_model(reader, site, name)
     return {
         "ip": (d.get("primary_ip4") or "").split("/")[0],
-        "platform": d.get("platform_name") or d.get("platform_slug") or "",
+        "platform": platform,
+        "model": model,
         "vendor": d.get("manufacturer_name") or "",
         "serial": d.get("serial_number") or "",
         "metadata": {
@@ -442,6 +447,7 @@ def _node_details(d, nid, reader: CaptureReader, has_lldp, lldp_when, neighbor_r
             "device_dir": f"{site}/{name}",
             "site": site,
             "role": d.get("role_slug") or "",
+            "icon": icon_for(model, d.get("role_slug") or "", platform),
             "platform_slug": d.get("platform_slug") or "",
             "out_of_scope": bool(scope_sites and site not in scope_sites),
             "lldp": "ok" if nid in has_lldp else "missing",
