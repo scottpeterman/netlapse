@@ -1,5 +1,5 @@
-Third-party JavaScript bundled for the offline topology viewer.
-All are MIT-licensed and unmodified; versions pinned to what the viewer was written against.
+Third-party files bundled for the offline topology viewer, all unmodified. The JavaScript is
+MIT-licensed, versions pinned to what the viewer was written against. The icons are last.
 
 ========================================================================
 cytoscape 3.28.1  (MIT)
@@ -190,3 +190,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+========================================================================
+Cisco network topology icons  (../icons/*.jpg)
+========================================================================
+From Cisco's published topology icon library, by way of Secure Cartography.
+Cisco permits free use of the icons as long as they are not altered; the
+files here are unmodified and need to stay that way.
+https://www.cisco.com/c/en/us/about/brand-center/network-topology-icons.html

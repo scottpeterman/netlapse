@@ -27,6 +27,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from netlapse.topology import build_topology, diff_topologies
+from netlapse.topology.hardware import HW_CAPTURE_ORDER, HW_KEYS, first_field as _first
 from netlapse.topology.history import CaptureReader, parse_as_of
 from netlapse.topology.lldp import normalize_records, records_from_envelope
 from netlapse.topology.names import NameResolver, interface_key
@@ -156,16 +157,6 @@ def _mac_hex(v) -> str:
     return _HEX.sub("", str(v or "").lower())
 
 
-def _first(rec: dict, keys) -> str:
-    for k in keys:
-        v = rec.get(k)
-        if isinstance(v, list):
-            v = ",".join(str(x) for x in v if x)
-        if v:
-            return str(v).strip()
-    return ""
-
-
 @router.get("/mac")
 def mac_table(request: Request, device_dir: str, as_of: Optional[str] = None):
     dev = _resolve_device(request, device_dir)
@@ -231,17 +222,6 @@ def mac_table(request: Request, device_dir: str, as_of: Optional[str] = None):
 # chassis-hardware capture fills what's still missing (serial on Cisco, the
 # chassis row on Junos). Matching by name keeps unrelated captures (bgp6,
 # routesum, custom jobs) from ever being mistaken for hardware.
-_HW_CAPTURE_ORDER = ("version", "inventory", "hardware", "chassis")
-
-_HW_KEYS = {
-    "model": ("MODEL", "HARDWARE", "PLATFORM", "CHASSIS_DESCRIPTION", "PID", "DESCR"),
-    "serial": ("SERIAL_NUMBER", "SERIAL", "CHASSIS_SERIAL_NUMBER", "SN"),
-    "os_version": ("SOFTWARE_VERSION", "JUNOS_VERSION", "VERSION", "OS_VERSION", "IMAGE_VERSION"),
-    "uptime": ("UPTIME",),
-    "hw_rev": ("HW_VERSION", "HARDWARE_REV", "VID"),
-}
-
-
 def _iso(dt) -> str:
     return dt.isoformat() + "Z" if dt else ""
 
@@ -335,13 +315,13 @@ def node_detail(request: Request, device_dir: str, as_of: Optional[str] = None):
 
     hw = {}
     hw_from = []
-    for want in _HW_CAPTURE_ORDER:
+    for want in HW_CAPTURE_ORDER:
         for ct in sorted(c for c in parsed if want in c):
             recs, when = parsed[ct]
             if not recs or ct in hw_from:
                 continue
             rec = recs[0]
-            found = {k: _first(rec, keys) for k, keys in _HW_KEYS.items()}
+            found = {k: _first(rec, keys) for k, keys in HW_KEYS.items()}
             added = {k: v for k, v in found.items() if v and k not in hw}
             if added:
                 hw.update(added)
