@@ -117,3 +117,16 @@ forwarding:
   # Devices whose route capture is this much older than the newest one are
   # flagged in the report: a mixed-age model can show a half-finished change.
   stale_minutes: 120
+
+  # Change tracking. After each collection run the model is built over the
+  # latest captures and stored per device as two captures of its own, so
+  # forwarding changes show up in Changes like config changes do:
+  #   forwarding        what each device does with each destination
+  #   forwarding-paths  each endpoint's whole path to every other (paths: true)
+  # sites: [] tracks every site. Paths grow with the square of the endpoint
+  # count and are left out above max_endpoints.
+  track:
+    enabled: true
+    sites: []
+    paths: true
+    max_endpoints: 300

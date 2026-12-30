@@ -6,7 +6,9 @@ Forwarding API.
   GET /api/v1/forwarding/trace    ?src=&dest=&site=&as_of=
   GET /api/v1/forwarding/check    ?site=&as_of=
   GET /api/v1/forwarding/report   ?site=&as_of=      standalone HTML report
-  GET /api/v1/forwarding/pairs.csv ?site=&as_of=
+  GET /api/v1/forwarding/pairs.csv ?site=&as_of=     one row per directed pair
+  GET /api/v1/forwarding/hops.csv  ?site=&as_of=     one row per next hop of every path
+  GET /api/v1/forwarding/tracking                    change tracking: on or off, last run
 
 Every endpoint but options also takes the endpoint scope:
   roles=a,b  platforms=a,b  manufacturers=a,b  dest_mode=vlan|subnet|loopback|list
@@ -150,3 +152,27 @@ def pairs_csv(request: Request, site: Optional[str] = None, as_of: Optional[str]
                     " ".join(p["dep_devs"]), " | ".join(p["exits"])])
     return Response(buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": 'attachment; filename="forwarding_pairs.csv"'})
+
+
+@router.get("/hops.csv")
+def hops_csv(request: Request, site: Optional[str] = None, as_of: Optional[str] = None,
+             scope: Scope = Depends()):
+    from netlapse.forwarding.walk import HOP_COLUMNS, hop_rows
+    svc = _service(request)
+    data, _ = _wrap_config_errors(lambda: svc.matrix(_sites(site), _as_of(as_of), False, scope.value))
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(HOP_COLUMNS)
+    w.writerows(hop_rows(data))
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="forwarding_hops.csv"'})
+
+
+@router.get("/tracking")
+def tracking(request: Request):
+    svc = _service(request)
+    cfg = _wrap_config_errors(svc.config)
+    tracker = getattr(request.app.state, "forwarding_tracker", None)
+    last = tracker.last_run if tracker else None
+    return {"enabled": cfg.track_enabled, "running": tracker is not None, "sites": cfg.track_sites,
+            "last_run": last and {**last, "changed": len({c["device"] for c in last["changed"]})}}

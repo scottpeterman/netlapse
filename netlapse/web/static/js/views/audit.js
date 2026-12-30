@@ -99,7 +99,8 @@ export async function init() {
     // Capture types
     try {
         const t = await api.captureTypes();
-        if (Array.isArray(t) && t.length) _captureTypes = t;
+        // forwarding and forwarding-paths are computed, not parsed
+        if (Array.isArray(t) && t.length) _captureTypes = t.filter(c => c !== 'forwarding' && c !== 'forwarding-paths');
     } catch { /* keep default */ }
 
     // Default to the first non-config type if there is one (config doesn't

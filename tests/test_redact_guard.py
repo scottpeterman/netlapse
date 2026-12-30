@@ -193,3 +193,19 @@ def test_git_backend_no_churn_and_sealed_committed(env):
     assert cli(["--dir", str(keydir), "restore-stored", "--data", str(tmp / "repo"), "--site", "den1",
                 "--device", "leaf1", "--version", c1, "--out", str(out), "--passphrase-env", "PW_GIT"]) == 0
     assert out.read_text() == EOS
+
+
+def test_as_of_reads_git_history_through_the_guard(env):
+    from datetime import datetime, timedelta
+
+    from netlapse.storage.git_backend import GitBackend
+    from netlapse.topology.history import CaptureReader
+    tmp, _keydir, cfg, lookup = env
+    backend = GitBackend(tmp / "git")
+    backend.initialize()
+    st = GuardedStorage(backend, SecretsGuard(cfg, lookup))
+    st.store_batch([snap("v1\n", ct="arp")])
+    later = datetime.utcnow() + timedelta(minutes=1)
+    assert CaptureReader(st, later).raw("den1", "leaf1", "arp")[0] == "v1\n"
+    (backend.base_path / "den1" / "leaf1" / "arp.txt").unlink()     # history, not the working file
+    assert CaptureReader(st, later).raw("den1", "leaf1", "arp")[0] == "v1\n"

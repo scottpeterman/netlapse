@@ -26,6 +26,11 @@ from typing import Optional, List
 
 logger = logging.getLogger(__name__)
 
+# Captures netlapse computes from other captures (netlapse.forwarding.track).
+# Versioned and diffed like the rest, but there is no device output behind
+# them to parse, and One Search would only find the originals twice.
+DERIVED_CAPTURE_TYPES = frozenset({"forwarding", "forwarding-paths"})
+
 
 # ---------------------------------------------------------------------------
 # Data classes shared by all backends
@@ -268,6 +273,8 @@ class StorageBackend(abc.ABC):
                     continue
 
                 for txt_path in sorted(device_dir.glob("*.txt")):
+                    if txt_path.stem in DERIVED_CAPTURE_TYPES:
+                        continue
                     try:
                         text = txt_path.read_text(
                             encoding="utf-8", errors="replace"

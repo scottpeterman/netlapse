@@ -178,6 +178,10 @@ DIFF_KEY_FIELDS: Dict[str, List[List[str]]] = {
         ["PID"],
         ["NAME"],
     ],
+
+    # Computed by netlapse.forwarding.track, one record per destination.
+    "forwarding": [["DESTINATION", "ENDPOINT"]],
+    "forwarding-paths": [["DESTINATION", "ENDPOINT"]],
 }
 
 # Capture types that are DOCUMENTS, not record sets.

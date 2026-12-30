@@ -51,6 +51,7 @@ from typing import Optional, List, Tuple
 
 from netlapse.storage.diff import DIFF_KEY_FIELDS, is_record_capture
 from netlapse.storage.backend import (
+    DERIVED_CAPTURE_TYPES,
     StorageBackend,
     Snapshot,
     StoredVersion,
@@ -143,7 +144,8 @@ class FileBackend(StorageBackend):
             # (the prompt matched early and the capture ended mid-stream) than
             # a real change of that size. Both lengths are already in hand, so
             # flag it either way rather than storing it silently.
-            if existing and len(snapshot.raw_text) < len(existing) * 0.75:
+            if (existing and len(snapshot.raw_text) < len(existing) * 0.75
+                    and snapshot.capture_type not in DERIVED_CAPTURE_TYPES):
                 logger.warning(
                     "%s/%s/%s shrank %d -> %d bytes; possible truncated read",
                     snapshot.site, snapshot.device, snapshot.capture_type,

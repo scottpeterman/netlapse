@@ -17,7 +17,7 @@
  *   /api/v1/forwarding/matrix   ?site&as_of&refresh&roles&platforms&manufacturers&dest_mode
  *   /api/v1/forwarding/trace    ?src&dest&site&as_of
  *   /api/v1/forwarding/report   standalone HTML (new tab)
- *   /api/v1/forwarding/pairs.csv
+ *   /api/v1/forwarding/pairs.csv, hops.csv
  *
  * Deep link: #/forwarding?site=iad1,iad2&as_of=2026-11-20T12:00:00Z
  *            &roles=router&dest=loopback
@@ -220,7 +220,8 @@ export function render() {
                     <div class="fw-row">
                         <span class="fw-status" id="fw-status"></span>
                         <a class="btn btn-sm" id="fw-report" target="_blank" rel="noopener">Report</a>
-                        <a class="btn btn-sm" id="fw-csv">CSV</a>
+                        <a class="btn btn-sm" id="fw-csv" title="One row per source and destination">Pairs CSV</a>
+                        <a class="btn btn-sm" id="fw-hops" title="One row per next hop of every path, sorted for diffing">Hops CSV</a>
                     </div>
                 </div>
             </div>
@@ -578,6 +579,7 @@ async function load(refresh) {
         _builtQuery = q;
         document.getElementById('fw-report').href = `/api/v1/forwarding/report?${q}`;
         document.getElementById('fw-csv').href = `/api/v1/forwarding/pairs.csv?${q}`;
+        document.getElementById('fw-hops').href = `/api/v1/forwarding/hops.csv?${q}`;
         const c = data.cache || {};
         setStatus(`${c.cached ? 'Cached model' : 'Built'} · ${esc(c.built_at || '')}${c.cached ? '' : ` in ${c.build_seconds}s`}
             · ${esc(data.meta.as_of ? 'as of ' + data.meta.as_of : 'latest')}`);

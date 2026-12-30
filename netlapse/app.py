@@ -256,6 +256,11 @@ async def start_scheduler(app: FastAPI) -> Scheduler:
         collection_config.get("inter_command_time", 1.0),
         collection_config.get("echo_grace") or 1.5,
     )
+    from netlapse.forwarding.track import ForwardingTracker
+    app.state.forwarding_tracker = ForwardingTracker(
+        app.state.storage, lambda: app.state.db.list_devices(status="active"),
+        app_config=config, jobs_fn=app.state.db.list_jobs,
+    )
     scheduler = Scheduler(
         db=app.state.db,
         vault=app.state.vault,
@@ -269,6 +274,7 @@ async def start_scheduler(app: FastAPI) -> Scheduler:
         credential_fallback=credential_fallback,
         proxy_config=proxy_config,
         internal_token=getattr(app.state, "internal_token", None),
+        forwarding_tracker=app.state.forwarding_tracker,
     )
     await scheduler.start()
     app.state.scheduler = scheduler
