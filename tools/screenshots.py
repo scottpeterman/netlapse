@@ -146,17 +146,24 @@ class Shooter:
         await self.snap(out, "forwarding_overview")
 
         # 2. a cross-site pair, both directions (tall viewport: the card must fit
-        #    under the fixed page header or the header lands in the shot)
-        await page.set_viewport_size({"width": 1440, "height": 2000})
+        #    under the fixed page header or the header lands in the shot; wide
+        #    enough for seven hops, which the page otherwise scrolls)
+        await page.set_viewport_size({"width": 2150, "height": 2000})
         await go("pair=leaf05.den2|leaf03.den1", "#fw-detail .fw-layers")
         await self.snap(out, "forwarding_pair", card("#fw-detail"))
+
+        # 2b. an MLAG pair as one endpoint, both members at hop 0
+        await page.set_viewport_size({"width": 1440, "height": 2000})
+        await go("pair=leaf10%2Bleaf11.den2|leaf01.den2", "#fw-detail .fw-layers")
+        await self.snap(out, "forwarding_mlag", card("#fw-detail"))
 
         # 3. first-hop fanout: the single-homed leafs light up
         await page.set_viewport_size({"width": 1440, "height": 1200})
         await go("color=fanout")
         await self.snap(out, "forwarding_fanout", card("#fw-mx"))
 
-        # 4. trace into the black hole
+        # 4. trace into the black hole (a trace shows both directions: tall and wide)
+        await page.set_viewport_size({"width": 2150, "height": 2000})
         await go("trace=leaf03.den1~10.20.12.10", "#fw-trace-out .fw-layers")
         await self.snap(out, "forwarding_trace_blackhole", card("#fw-trace-out"))
 
@@ -165,6 +172,7 @@ class Shooter:
         await self.snap(out, "forwarding_trace_long_way", card("#fw-trace-out"))
 
         # 6. data quality and the per-endpoint summary
+        await page.set_viewport_size({"width": 1440, "height": 1200})
         await go()
         await self.snap(out, "forwarding_quality", card("#fw-quality"))
         await self.snap(out, "forwarding_summary", card("#fw-sum"))
@@ -191,26 +199,33 @@ class Shooter:
         # 10. optional walkthrough GIF, in its own context so the video holds
         #     only the walkthrough, at a size whose text survives downscaling
         if self.args.gif:
-            vctx, vp = await self.video_page({"width": 1180, "height": 760})
+            vctx, vp = await self.video_page({"width": 1440, "height": 960})
+            t0 = time.time()
+
+            async def show(js):
+                # scrollIntoView also nudges the page itself; put that back so the sidebar stays put
+                await vp.evaluate(f"{js}.scrollIntoView({{block: 'start'}}); document.scrollingElement.scrollTop = 0")
+
             await vp.goto(f"{BASE}/#/forwarding?{FW_SITES}")
             await vp.wait_for_selector("#fw-mx td[data-k]", timeout=120000)
             await vp.evaluate("document.fonts.ready")
+            lead_in = time.time() - t0
             await vp.wait_for_timeout(1200)
             for mode in ("asym", "fanout", "status"):
                 await vp.select_option("#fw-mode", mode)
                 await vp.wait_for_timeout(1300)
             await vp.click('#fw-mx td[data-k="leaf05.den2|leaf03.den1"]')
             await vp.wait_for_selector("#fw-detail .fw-layers")
-            await vp.evaluate("document.getElementById('fw-detail').scrollIntoView({block: 'start'})")
+            await show("document.getElementById('fw-detail')")
             await vp.wait_for_timeout(2600)
             await vp.select_option("#fw-src", "leaf03.den1")
             await vp.fill("#fw-dest", "10.20.12.10")
             await vp.click("#fw-trace-go")
             await vp.wait_for_selector("#fw-trace-out .fw-layers")
-            await vp.evaluate("document.getElementById('fw-trace-out').closest('.card').scrollIntoView({block: 'start'})")
+            await show("document.getElementById('fw-trace-out').closest('.card')")
             await vp.wait_for_timeout(2600)
             await vctx.close()
-            make_gif(await vp.video.path(), out / "forwarding_walkthrough.gif")
+            make_gif(await vp.video.path(), out / "forwarding_walkthrough.gif", width=1200, start=lead_in)
 
     # ── Topology ────────────────────────────────────────────────────────
 

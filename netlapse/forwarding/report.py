@@ -57,6 +57,7 @@ PAGE = r"""<!DOCTYPE html>
   .layer .hop { color: var(--muted); font-size: 11px; }
   .node { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 4px; padding: 5px 7px; background: #fbfcfe; }
   .node .n { font-weight: 600; }
+  .node .src { font-size: 11px; font-family: ui-monospace, Menlo, monospace; color: #2e7d4f; }
   .node .r { color: var(--muted); font-size: 11px; }
   .node .x { font-size: 11px; font-family: ui-monospace, Menlo, monospace; }
   .node.delivers { border-left-color: #2e7d4f; }
@@ -125,10 +126,21 @@ const _keepFull = new Set(tors.map(t => t.replace(/\.[^.]+$/, ''))).size < tors.
 const short = n => _keepFull ? n : n.replace(/\.[^.]+$/, '');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+function scopeText(sc) {
+  if (!sc) return 'endpoints per forwarding.yaml';
+  const parts = [];
+  if ((sc.roles || []).length) parts.push(`roles ${sc.roles.join(', ')}`);
+  if (sc.match) parts.push(`name ~ ${sc.match}`);
+  if ((sc.platforms || []).length) parts.push(`platforms ${sc.platforms.join(', ')}`);
+  if ((sc.manufacturers || []).length) parts.push(`manufacturers ${sc.manufacturers.join(', ')}`);
+  return `Endpoints: ${parts.join(' · ') || 'none'} · path ${({ vlan: 'data VLAN to data VLAN', subnet: 'subnet to subnet', loopback: 'loopback to loopback' })[sc.dest || 'vlan'] || 'forwarding.yaml list'}` +
+    (sc.junos_nh === 'rib' ? ' · Junos next hops: whole active path' : sc.junos_nh === 'fib' ? ' · Junos next hops: > only' : '');
+}
+
 // ---------- header + cards
 const m = D.meta;
 document.getElementById('meta').textContent =
-  `Sites: ${(m.sites || []).join(', ') || 'all'} · as of ${m.as_of || 'latest'} · newest route capture ${(m.skew && m.skew.newest) || '-'} · built ${m.built_at} · ${m.devices} devices modeled`;
+  `Sites: ${(m.sites || []).join(', ') || 'all'} · ${scopeText(m.scope)} · as of ${m.as_of || 'latest'} · newest route capture ${(m.skew && m.skew.newest) || '-'} · built ${m.built_at} · ${m.devices} devices modeled`;
 const st = m.status || {};
 const cards = [
   ['Endpoints', m.tors], ['Directed pairs', m.pairs], ['Delivered (all paths)', st.ok || 0],
@@ -217,9 +229,10 @@ document.getElementById('filter').addEventListener('input', render);
 // ---------- detail
 function layers(src, dst) {
   const A = D.actions[dst] || {};
-  const depth = new Map([[src, 0]]);
-  const order = [[src]];
-  let frontier = [src];
+  const start = (D.meta.mlag_pairs || {})[src] || [src];
+  const depth = new Map(start.map(s => [s, 0]));
+  const order = [start];
+  let frontier = start;
   while (frontier.length) {
     const next = [];
     for (const n of frontier) {
@@ -237,9 +250,14 @@ function layers(src, dst) {
   }
   return order.map(layer => layer.map(n => ({ n, a: A[n] || { t: 'unknown' } })));
 }
-function nodeHtml(n, a) {
+function ownNet(name) {
+  const t = D.tors.find(x => x.name === name || (x.members || []).includes(name));
+  return t ? `${t.interface ? t.interface + ' ' : ''}${t.subnet}` : '';
+}
+function nodeHtml(n, a, isSource) {
   const cls = a.t === 'fwd' ? '' : a.t;
   let h = `<div class="node ${cls}"><div class="n">${esc(n)}</div>`;
+  if (isSource && ownNet(n)) h += `<div class="src">source ${esc(ownNet(n))}</div>`;
   if (a.p) h += `<div class="r">${esc(a.p)} ${esc(a.proto || '')}<span class="badge ${esc(a.c)}">${esc(a.c)}</span></div>`;
   if (a.t === 'fwd') {
     const seen = new Set();
@@ -258,12 +276,12 @@ function nodeHtml(n, a) {
 function dirHtml(src, dst, title) {
   const p = P[src + '|' + dst];
   const L = layers(src, dst);
-  let h = `<div class="dir"><h3>${esc(title)}: ${esc(src)} → ${esc(dst)}</h3>`;
-  h += `<div class="sum">${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} ECMP paths · first-hop fanout ${p.fanout}` +
+  let h = `<div class="dir"><h3>${esc(title)}: ${esc(src)} <span class="muted">${esc(ownNet(src))}</span> → ${esc(dst)} <span class="muted">${esc(ownNet(dst))}</span></h3>`;
+  h += `<div class="sum">${esc(p.status)} · terminals ${esc(p.terms.join(', '))} · hops ${p.minh}-${p.maxh} · ${p.np} path${p.np === 1 ? '' : 's'} · first-hop fanout ${p.fanout}` +
        (p.dep ? ` · ${p.dep} devices forwarding on default/aggregate (${esc(p.dep_devs.join(', '))})` : '') + `</div>`;
   if (p.exits.length) h += `<div class="sum">exits: ${esc(p.exits.join('; '))}</div>`;
   h += '<div class="layers">' + L.map((layer, i) =>
-    `<div class="layer"><div class="hop">hop ${i}</div>${layer.map(x => nodeHtml(x.n, x.a)).join('')}</div>`).join('') + '</div></div>';
+    `<div class="layer"><div class="hop">hop ${i}</div>${layer.map(x => nodeHtml(x.n, x.a, i === 0)).join('')}</div>`).join('') + '</div></div>';
   return h;
 }
 function showDetail(src, dst) {
@@ -313,7 +331,12 @@ document.getElementById('torsum').addEventListener('click', e => {
            sk.stale.map(x => `${esc(x.device)} ${x.minutes_behind}m`).join(', '));
   const pr = Object.entries(m.problems || {});
   if (pr.length) q.push(`<b>Route captures that can't be modeled</b>: ` + pr.map(([d, p]) => `${esc(d)}: ${esc(p)}`).join('; '));
-  if ((m.no_dest_tors || []).length) q.push(`<b>Endpoints without a destination subnet</b>: ${esc(m.no_dest_tors.join(', '))}`);
+  if ((m.no_dest_tors || []).length) q.push(`<b>Endpoints without a destination</b>: ${esc(m.no_dest_tors.join(', '))}`);
+  const sv = Object.entries(m.shared_vlans || {});
+  if (sv.length) q.push(`<b>Endpoints left out, data VLANs shared</b>: ` + sv.map(([d, w]) => `${esc(d)}: ${esc(w.join('; '))}`).join(' · '));
+  const mp = Object.keys(m.mlag_pairs || {});
+  if (mp.length) q.push(`<b>MLAG pairs, one endpoint each</b>: ${esc(mp.join(', '))}`);
+  if ((m.mlag_notes || []).length) q.push(`<b>mlag_pairs entries not used</b>: ${esc(m.mlag_notes.join('; '))}`);
   const amb = Object.entries(m.ambiguous_ips || {});
   if (amb.length) q.push(`<b>Addresses owned by more than one device</b>: ` + amb.map(([ip, o]) => `${esc(ip)} (${esc(o.join(', '))})`).join('; '));
   if ((m.excluded || []).length) q.push(`<b>Excluded</b>: ${esc(m.excluded.join(', '))}`);

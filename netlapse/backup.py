@@ -8,7 +8,8 @@ live config.yaml exactly the way the daemon resolves it:
 
   config.yaml                    $NETLAPSE_CONFIG or ~/.netlapse/config.yaml
   definitions                    captures.yaml, jobs.yaml, roles.yaml,
-                                 volatility.yaml in the definitions dir
+                                 volatility.yaml, forwarding.yaml in the
+                                 definitions dir
   netlapse.db                    config `dcim_db` — devices, jobs, history,
                                  users and sessions
   vault.db                       ~/.netlapse/vault.db — credentials, still
@@ -90,7 +91,11 @@ _CONFIG_FILE_RE = re.compile(
 
 def _is_config_file(name: str) -> bool:
     return bool(_CONFIG_FILE_RE.match(name))
-DEFINITION_NAMES = ("captures.yaml", "jobs.yaml", "roles.yaml", "volatility.yaml")
+DEFINITION_NAMES = ("captures.yaml", "jobs.yaml", "roles.yaml", "volatility.yaml", "forwarding.yaml")
+# What archives covered before the manifest listed it (definitions_covered).
+# A file an archive never looked for isn't "absent from the backup", so a
+# restore leaves the current one in place.
+LEGACY_DEFINITION_NAMES = ("captures.yaml", "jobs.yaml", "roles.yaml", "volatility.yaml")
 ARCHIVE_RE = re.compile(r"^[A-Za-z0-9._-]+\.tar\.gz$")
 
 PENDING_MARKER = ".restore-pending.json"
@@ -404,6 +409,7 @@ def create_backup(
                 members.append((tmpd / "definitions" / n, f"state/definitions/{n}"))
                 defs.append(n)
         components["definitions"] = defs
+        components["definitions_covered"] = list(DEFINITION_NAMES)
 
         for key, src in (
             ("netlapse.db", paths.dcim_db),
@@ -816,10 +822,12 @@ def apply_pending_restore(config_path: Optional[Path] = None) -> Optional[Dict[s
         src = staging / "state" / "secrets" / arc
         if src.is_file():
             plan.append((src, dst))
-    # Definition files present now but absent from the archive are removed.
+    # Definition files present now but absent from the archive are removed,
+    # unless the archive predates netlapse backing that file up.
+    covered = (manifest.get("components") or {}).get("definitions_covered") or LEGACY_DEFINITION_NAMES
     removals = [
         target.definitions_dir / n for n in DEFINITION_NAMES
-        if n not in restored_defs and (target.definitions_dir / n).is_file()
+        if n in covered and n not in restored_defs and (target.definitions_dir / n).is_file()
         and (target.definitions_dir / n).resolve() != cfg_path.resolve()
     ]
 

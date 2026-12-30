@@ -19,7 +19,12 @@ forked template keeps working as long as its columns look the same:
     eos        PREFIX + NEXT_HOP list              (fixed arista_eos_show_ip_route_v2)
                NETWORK + PREFIX_LENGTH + NEXT_HOP  (arista_eos_show_ip_route)
     cisco      NEXTHOP_IP / NEXTHOP_IF, one row per next hop, NETWORK filled down
-               (cisco_ios_show_ip_route, cisco_nxos_show_ip_route)
+               (cisco_ios_show_ip_route, cisco_nxos_show_ip_route,
+               hp_comware_display_ip_routing-table)
+    aoscx      IP_ADDRESS + PREFIX_LENGTH + INTERFACE list + STATUS list
+               (aruba_aoscx_show_ip_route_all-vrfs)
+    procurve   DESTINATION + GATEWAY + VLAN_NAME + TYPE, one row per next hop
+               (hp_procurve_show_ip_route)
 
 A route capture from the original juniper_junos_show_route (no next hops) is
 reported as unusable rather than silently modeled as "no route".
@@ -96,6 +101,10 @@ def family(record: dict) -> str:
         return "cisco"
     if "NEXT_HOP" in record and ("PREFIX" in record or "NETWORK" in record):
         return "eos"
+    if "STATUS" in record and "IP_ADDRESS" in record and "INTERFACE" in record:
+        return "aoscx"
+    if "DESTINATION" in record and "GATEWAY" in record and "TYPE" in record:
+        return "procurve"
     if "PREFIX" in record and "PREFERENCE" in record:
         return "junos_no_nh"
     return "unknown"
@@ -204,7 +213,16 @@ def _cisco_rows(records: Iterable[dict]) -> Iterable[Tuple[str, Route]]:
         proto = g["proto"]
         hops = tuple(dict.fromkeys(g["hops"]))
         base = proto.split("-")[0] if proto else ""
-        if base in _CISCO_CONN:
+        if proto == "Direct":
+            # Comware: connected routes carry the device's own address as next
+            # hop, its own host routes 127.0.0.1. Loopback, multicast and the
+            # subnet/broadcast /32s it also lists don't forward anything.
+            own = any(h == "127.0.0.1" for h, _ in hops)
+            if net >= 0xE0000000 or (net >> 24) in (0, 127) or (plen == 32 and not own):
+                continue
+            kind = "local" if own else "conn"
+            hops = tuple((None, i) for _, i in hops)
+        elif base in _CISCO_CONN:
             kind = "conn"
         elif base in _CISCO_LOCAL:
             kind = "local"
@@ -213,6 +231,67 @@ def _cisco_rows(records: Iterable[dict]) -> Iterable[Tuple[str, Route]]:
         else:
             kind = _kind_from_hops(hops, "unk")
         yield vrf, (net, plen, kind, proto, hops)
+
+
+def _aoscx(rec: dict) -> Optional[Tuple[str, Route]]:
+    """AOS-CX prints one "via" per path: a next-hop IP or an interface, never both."""
+    pp = parse_prefix(f"{_scalar(rec.get('IP_ADDRESS'))}/{_scalar(rec.get('PREFIX_LENGTH'))}")
+    if pp is None:
+        return None
+    net, plen = pp
+    vrf = _scalar(rec.get("VRF")) or "default"
+    proto = _scalar(rec.get("STATUS"))
+    hops = tuple((v, "") if _IPV4.fullmatch(v) else (None, v) for v in as_list(rec.get("INTERFACE")))
+    if proto in ("connected", "local"):
+        return vrf, (net, plen, "conn" if proto == "connected" else "local", proto, hops)
+    return vrf, (net, plen, _kind_from_hops(hops, "fwd" if any(h for h, _ in hops) else "unk"), proto, hops)
+
+
+def _procurve_rows(records: Iterable[dict]) -> Iterable[Tuple[str, Route]]:
+    """ArubaOS-Switch: the gateway is an address, a VLAN name, a loopback, or
+    reject/blackhole. The VLAN id names the interface ("Vlan10"). The switch's
+    own addresses aren't listed; they come from the ip_interfaces capture."""
+    grouped: Dict[Tuple[int, int], dict] = {}
+    for rec in records:
+        pp = parse_prefix(_scalar(rec.get("DESTINATION")))
+        if pp is None or (pp[0] >> 24) == 127:
+            continue
+        gw, vlan = _scalar(rec.get("GATEWAY")).strip(), _scalar(rec.get("VLAN_NAME"))
+        proto = _scalar(rec.get("TYPE"))
+        ifn = f"Vlan{vlan}" if vlan else ""
+        if gw.lower() in ("reject", "blackhole"):
+            kind, hop = "drop", None
+        elif proto == "connected":
+            kind, hop = "conn", (None, ifn or gw)
+        elif _IPV4.fullmatch(gw):
+            kind, hop = "fwd", (gw, ifn)
+        else:
+            kind, hop = "unk", None
+        g = grouped.setdefault(pp, {"kind": kind, "proto": proto, "hops": []})
+        if hop and g["kind"] == kind:
+            g["hops"].append(hop)
+    for (net, plen), g in grouped.items():
+        yield "default", (net, plen, g["kind"], g["proto"], tuple(dict.fromkeys(g["hops"])))
+
+
+def _fill_egress(routes: List[Route]) -> List[Route]:
+    """Give next hops without an interface the one whose connected subnet holds
+    them, so the LLDP neighbor on that port can still identify the device."""
+    conn: Dict[int, Dict[int, str]] = {}
+    for net, plen, kind, _proto, hops in routes:
+        if kind == "conn" and hops and hops[0][1]:
+            conn.setdefault(plen, {})[net] = hops[0][1]
+    lens = sorted(conn, reverse=True)
+    seen: Dict[str, str] = {}
+
+    def egress(ip: str) -> str:
+        if ip not in seen:
+            a = ip2int(ip)
+            seen[ip] = next((conn[p][a & MASKS[p]] for p in lens if (a & MASKS[p]) in conn[p]), "")
+        return seen[ip]
+
+    return [(net, plen, kind, proto, tuple((h, i or egress(h)) if h else (h, i) for h, i in hops))
+            for net, plen, kind, proto, hops in routes]
 
 
 def normalize_routes(records: Optional[List[dict]], fib_only: bool = True) -> Tuple[Dict[str, List[Route]], dict]:
@@ -238,8 +317,10 @@ def normalize_routes(records: Optional[List[dict]], fib_only: bool = True) -> Tu
         return out, info
     if fam == "cisco":
         rows = _cisco_rows(records)
+    elif fam == "procurve":
+        rows = _procurve_rows(records)
     else:
-        conv = (lambda r: _junos(r, fib_only)) if fam == "junos" else _eos
+        conv = {"junos": lambda r: _junos(r, fib_only), "aoscx": _aoscx}.get(fam, _eos)
         rows = (conv(r) for r in records)
     for item in rows:
         if item is None:
@@ -247,6 +328,8 @@ def normalize_routes(records: Optional[List[dict]], fib_only: bool = True) -> Tu
         vrf, route = item
         out.setdefault(vrf, []).append(route)
         info["usable"] += 1
+    if fam == "aoscx":
+        out = {v: _fill_egress(rs) for v, rs in out.items()}
     # The pre-fix v2 template (PREFIX column) dropped every connected route; a
     # device always has some, so none at all means the old parse.
     if (fam == "eos" and "PREFIX" in records[0] and info["usable"]
@@ -282,3 +365,59 @@ def owned_from_routes(routes: Iterable[Route]) -> List[str]:
             if not ip.startswith(NOT_OWNED_PREFIXES):
                 owned.add(ip)
     return sorted(owned)
+
+
+# ── Junos load balancing from the stored config ───────────────────────────
+#
+# `show route` marks one next hop ">" per route whether or not the box
+# load-balances. With `routing-options forwarding-table export P` where P has
+# `then load-balance ...`, the forwarding table holds every next hop of the
+# active path (a ulst); without it, only the ">" one. The config is the only
+# place the stored captures say which.
+
+_SET_EXPORT = re.compile(r"^set\s+(?:groups\s+(\S+)\s+)?(?:routing-instances\s+(\S+)\s+)?"
+                         r"routing-options\s+forwarding-table\s+export\s+(.+?)\s*$")
+_SET_LB = re.compile(r"^set\s+(?:groups\s+(\S+)\s+)?policy-options\s+policy-statement\s+(\S+)\s+.*\bthen\s+load-balance\b")
+_SET_APPLY = re.compile(r"^set\s+apply-groups\s+(.+?)\s*$")
+
+
+def _names(value: str) -> List[str]:
+    return [x.strip('"') for x in value.strip().strip("[]").split() if x.strip('"')]
+
+
+def junos_load_balances(config_text: Optional[str], vrf: str = "default") -> Tuple[Optional[bool], str]:
+    """(load-balances?, why) from a Junos `show configuration | display set`.
+
+    None when there's no config or it isn't in set form. A policy applied
+    through a configuration group counts when that group is applied at the top.
+    """
+    if not config_text:
+        return None, "no stored config"
+    lines = [ln.strip() for ln in config_text.splitlines() if ln.strip().startswith("set ")]
+    if not lines:
+        return None, "stored config isn't in display-set form"
+    applied = set()
+    for ln in lines:
+        m = _SET_APPLY.match(ln)
+        if m:
+            applied.update(_names(m.group(1)))
+    want_ri = None if vrf in ("default", "", None) else vrf
+    exports: List[str] = []
+    lb_policies = set()
+    for ln in lines:
+        m = _SET_EXPORT.match(ln)
+        if m:
+            group, ri, pols = m.group(1), m.group(2), m.group(3)
+            if (group is None or group in applied) and ri == want_ri:
+                exports.extend(_names(pols))
+            continue
+        m = _SET_LB.match(ln)
+        if m and (m.group(1) is None or m.group(1) in applied):
+            lb_policies.add(m.group(2))
+    where = "routing-options" if want_ri is None else f"routing-instances {vrf} routing-options"
+    if not exports:
+        return False, f"no {where} forwarding-table export"
+    hit = [p for p in exports if p in lb_policies]
+    if hit:
+        return True, f"forwarding-table export {hit[0]} (load-balance)"
+    return False, f"forwarding-table export {' '.join(exports)} has no load-balance"

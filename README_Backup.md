@@ -11,7 +11,7 @@ its name, in the backup list, and in its `manifest.json`.
 | File | What it is |
 |---|---|
 | `config.yaml` | netlapse's configuration (not a device config) |
-| `captures.yaml`, `jobs.yaml`, `roles.yaml`, `volatility.yaml` | definitions |
+| `captures.yaml`, `jobs.yaml`, `roles.yaml`, `volatility.yaml`, `forwarding.yaml` | definitions |
 | `netlapse.db` | devices, jobs, job history, users and sessions |
 | `vault.db` | SSH and SNMP credentials, still encrypted under the vault password |
 | `tfsm_templates.db` | TextFSM templates, including Template Lab edits |
@@ -86,7 +86,8 @@ A staged restore shows what it will do in the banner, before you restart:
 **Cancel restore** discards a staged restore. Restarting is what applies it.
 
 A restore reproduces the archived settings exactly: definition files that
-exist now but are not in the archive are removed. An archive without the
+exist now but are not in the archive are removed. A `forwarding.yaml` is kept
+when the archive is from a version that didn't back it up. An archive without the
 config-secrets keys (older, or from before scrubbing) leaves the current keys
 in place.
 

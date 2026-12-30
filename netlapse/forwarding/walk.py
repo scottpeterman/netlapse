@@ -15,6 +15,14 @@ Terminals:
   exit       next hop leaves the modeled devices (transit, unmanaged, out of scope)
   loop       forwarding returns to a device already on the path
 
+Destinations come from forwarding.yaml: by default each endpoint's own data
+VLAN (data_vlan), so a pair (A, B) walks from A to B's VLAN and its reverse
+(B, A) from B back to A's VLAN.
+
+An MLAG pair is one endpoint: as a source its walk is both devices' walks
+together, as a destination either device delivers. Fanout is that of the device
+with fewer first hops, so one member losing an uplink still shows.
+
 Pair status:
   ok         every branch delivers at the destination endpoint
   elsewhere  every branch delivers, but on another device (shared L2 segment)
@@ -82,18 +90,29 @@ def _walk(actions: Dict[str, dict], src: str, action_fn: Callable[[str], dict]) 
     return visit(src)
 
 
-def _status(terms: set, delivered_at: List[str], dst: Optional[str]) -> str:
+def _walk_from(model: ForwardingModel, actions: Dict[str, dict], src: str,
+               action_fn: Callable[[str], dict]) -> dict:
+    """_walk from an endpoint: both devices of an MLAG pair, merged."""
+    ws = [_walk(actions, m, action_fn) for m in model.members(src)]
+    if len(ws) == 1:
+        return ws[0]
+    return {"minh": min(w["minh"] for w in ws), "maxh": max(w["maxh"] for w in ws),
+            "np": sum(w["np"] for w in ws),
+            **{k: set().union(*(w[k] for w in ws)) for k in ("terms", "reach", "dep", "exits")}}
+
+
+def _status(terms: set, delivered_at: List[str], dst: Tuple[str, ...]) -> str:
     if terms == {"delivers"}:
-        return "ok" if (dst is None or dst in delivered_at) else "elsewhere"
+        return "ok" if (not dst or set(dst) & set(delivered_at)) else "elsewhere"
     return "partial" if "delivers" in terms else "fail"
 
 
 def _summary(model: ForwardingModel, actions: Dict[str, dict], src: str, dst: Optional[str], s: dict) -> dict:
     delivered_at = sorted(n for n in s["reach"] if actions.get(n, {}).get("t") == "delivers")
-    first = actions[src]
-    fanout = len({(x["k"], x["n"]) for x in first.get("x", [])}) if first["t"] == "fwd" else 0
+    fanout = min(len({(x["k"], x["n"]) for x in a.get("x", [])}) if a["t"] == "fwd" else 0
+                 for a in (actions[m] for m in model.members(src)))
     return {
-        "status": _status(s["terms"], delivered_at, dst), "terms": sorted(s["terms"]),
+        "status": _status(s["terms"], delivered_at, model.members(dst) if dst else ()), "terms": sorted(s["terms"]),
         "minh": s["minh"], "maxh": s["maxh"], "np": s["np"], "reach": sorted(s["reach"]),
         "dep": len(s["dep"]), "dep_devs": sorted(s["dep"]), "exits": sorted(s["exits"]),
         "fanout": fanout, "delivered_at": delivered_at,
@@ -113,7 +132,7 @@ class MatrixResult:
             "meta": self.meta,
             "tors": [{"name": n, "site": model.site_of(n), "subnet": model.destinations[n].subnet,
                       "dest": model.destinations[n].host, "interface": model.destinations[n].interface,
-                      "unique": model.destinations[n].unique} for n in self.endpoints],
+                      "unique": model.destinations[n].unique, "members": list(model.members(n))} for n in self.endpoints],
             "tor_summary": self.endpoint_summary,
             "pairs": {f"{a}|{b}": p for (a, b), p in self.pairs.items()},
             "actions": self.actions,
@@ -139,14 +158,15 @@ def build_matrix(model: ForwardingModel, progress: Optional[Callable[[str], None
         for src in eps:
             if src == dst:
                 continue
-            pairs[(src, dst)] = _summary(model, actions, src, dst, _walk(actions, src, action_fn))
+            pairs[(src, dst)] = _summary(model, actions, src, dst, _walk_from(model, actions, src, action_fn))
         per_dest[dst] = actions
         if i % 10 == 0 or i == len(eps):
             progress(f"destinations {i}/{len(eps)}")
 
     for (a, b), p in pairs.items():
         r = pairs.get((b, a))
-        fa, fb = set(p["reach"]) - {a, b}, set(r["reach"]) - {a, b}
+        ends = {*model.members(a), *model.members(b)}
+        fa, fb = set(p["reach"]) - ends, set(r["reach"]) - ends
         p["sym"] = fa == fb
         p["only_fwd"] = sorted(fa - fb)
         p["only_rev"] = sorted(fb - fa)
@@ -173,11 +193,84 @@ def build_matrix(model: ForwardingModel, progress: Optional[Callable[[str], None
         "status": dict(status), "terminals": dict(terms),
         "asymmetric": sum(p["sym"] is False for p in pairs.values()), "signatures": len(sigs),
         "no_dest_tors": sorted(n for n in model.endpoints if n not in model.destinations),
+        "shared_vlans": {n: v for n, v in sorted(model.shared_vlans.items())},
+        "mlag_pairs": {n: list(m) for n, m in sorted(model.groups.items())}, "mlag_notes": model.mlag_notes,
         "excluded": model.excluded, "problems": model.problems,
         "ambiguous_ips": model.ambiguous_ips(), "skew": model.capture_skew(),
-        "config": model.cfg.source_path,
+        "config": model.cfg.source_path, "scope": model.cfg.scope(),
+        "junos_nh": {n: s.route_info["junos_nh"] for n, s in sorted(model.by_node.items())
+                     if s.route_info.get("junos_nh")},
     }
     return MatrixResult(endpoints=eps, pairs=pairs, actions=per_dest, endpoint_summary=summary, meta=meta)
+
+
+def _own_prefix_len(model: ForwardingModel, dint: int, fallback: int) -> int:
+    best = -1
+    for st in model.by_node.values():
+        r = st.lpm.lookup(dint)
+        if r is not None and r[1] > best and r[2] != "drop":
+            best = r[1]
+    return best if best > 0 else fallback
+
+
+def return_address(model: ForwardingModel, src: str) -> Optional[str]:
+    """Where the reverse of a trace from `src` goes: the source endpoint's own
+    probe address when it has one, else an address the device owns. In
+    data_vlan mode an endpoint without a data VLAN of its own gets no reverse
+    (its loopback follows different policy than the data it would stand for)."""
+    node = model.node_for_name(src)
+    if node is None:
+        return None
+    d = model.destinations.get(model.endpoint_of(node))
+    if d:
+        return d.host
+    if model.no_destination_reason(node):
+        return None
+    return model.address_for(node)
+
+
+def device_target(model: ForwardingModel, dest: str) -> str:
+    """The address a trace to `dest` aims at when `dest` names a device: an
+    endpoint's destination host, else an address the device owns. Raises
+    ValueError for a data_vlan endpoint without a data VLAN of its own."""
+    node = model.node_for_name(dest)
+    if node is None:
+        return dest
+    d = model.destinations.get(model.endpoint_of(node))
+    if d:
+        return d.host
+    why = model.no_destination_reason(node)
+    if why:
+        raise ValueError(why)
+    return model.address_for(dest) or dest
+
+
+def trace_both(model: ForwardingModel, src: str, dest: str) -> dict:
+    """Forward trace plus the reverse: from where the forward path delivered
+    back to the source. With several delivering devices (anycast, a shared
+    segment) the reverse starts at the first and says so."""
+    out = trace(model, src, dest)
+    origin = out.get("dest_endpoint") or (out.get("delivered_at") or [None])[0]
+    back_to = return_address(model, src)
+    rev = None
+    src_ep = model.endpoint_of(out["src"])
+    if origin and back_to and origin != src_ep:
+        rev = trace(model, origin, back_to)
+        rev["from_note"] = (f"from {origin}, one of {len(out['delivered_at'])} delivering devices"
+                            if len(out.get("delivered_at") or []) > 1
+                            and set(out["delivered_at"]) - set(model.members(origin)) else "")
+        ends = {*model.members(src_ep), *model.members(model.endpoint_of(origin))}
+        fa, fb = set(out["reach"]) - ends, set(rev["reach"]) - ends
+        out["sym"] = fa == fb
+        out["only_fwd"] = sorted(fa - fb)
+        out["only_rev"] = sorted(fb - fa)
+    elif not origin:
+        out["reverse_note"] = "no reverse: the forward path didn't deliver anywhere"
+    elif not back_to:
+        why = model.no_destination_reason(out["src"])
+        out["reverse_note"] = f"no reverse: {why}" if why else f"no reverse: {out['src']} owns no known address"
+    out["reverse"] = rev
+    return out
 
 
 def trace(model: ForwardingModel, src: str, dest: str) -> dict:
@@ -189,31 +282,48 @@ def trace(model: ForwardingModel, src: str, dest: str) -> dict:
     if node is None:
         raise KeyError(f"unknown or excluded device: {src}")
     dst_node = None
-    if model.node_for_name(dest) in model.destinations:
-        dst_node = model.node_for_name(dest)
+    if model.endpoint_of(model.node_for_name(dest)) in model.destinations:
+        dst_node = model.endpoint_of(model.node_for_name(dest))
         d = model.destinations[dst_node]
         dint, dplen, label = ip2int(d.host), d.plen, f"{d.host} ({d.subnet} on {dst_node})"
     else:
-        pp = parse_prefix(dest if "/" in dest else f"{dest}/32")
+        named = None
+        if parse_prefix(dest if "/" in dest else f"{dest}/32") is None:
+            # A modeled device that isn't an endpoint: trace to an address it owns
+            # (data_vlan mode refuses an endpoint whose VLAN was left out).
+            why = model.no_destination_reason(model.node_for_name(dest) or "")
+            if why:
+                raise ValueError(why)
+            named = model.address_for(dest)
+            if named is None and model.node_for_name(dest) is not None:
+                raise ValueError(f"{dest} owns no known address (add the ip-interfaces capture)")
+        target = named or dest
+        pp = parse_prefix(target if "/" in target else f"{target}/32")
         if pp is None:
-            raise ValueError(f"not an IPv4 address, prefix or endpoint: {dest}")
+            raise ValueError(f"not an IPv4 address, prefix or device: {dest}")
         dint, dplen = pp
         if dplen < 32:
             dint += 1
-        label = dest
+        label = f"{named} ({model.node_for_name(dest)})" if named else dest
         for n, dd in model.destinations.items():
             if (dint & ((0xFFFFFFFF << (32 - dd.plen)) & 0xFFFFFFFF)) == dd.net:
                 dst_node, dplen = n, dd.plen
                 break
+        else:
+            # Not in an endpoint subnet: the destination's own prefix is the
+            # longest route any modeled device has for it. A hop matching that
+            # is "specific", a shorter one "aggregate", /0 "default".
+            dplen = _own_prefix_len(model, dint, dplen)
 
     # Transit tables only hold routes that can match the endpoint subnets and
     # the model's extra_destinations; build the model with the traced address
     # in extra_destinations (the CLI does) to trace anything else.
     actions: Dict[str, dict] = {}
-    s = _walk(actions, node, lambda n: model.action(n, dint, dplen))
+    s = _walk_from(model, actions, node, lambda n: model.action(n, dint, dplen))
     out = _summary(model, actions, node, dst_node, s)
 
-    layers, seen, frontier = [[node]], {node}, [node]
+    start = list(model.members(node))
+    layers, seen, frontier = [start], set(start), start
     while frontier and len(layers) < 64:
         nxt = []
         for n in frontier:
