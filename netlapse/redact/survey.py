@@ -114,7 +114,7 @@ def main(argv: Optional[list] = None) -> int:
         for n, (orig, pl, al) in enumerate(zip(lines, p_lines, a_lines), 1):
             if n in leak_nos or "<<nl:l:" not in al or pl != orig:
                 continue
-            shown = orig.strip() if args.show_lines else head_of(orig, rules)
+            shown = orig.strip() if args.show_lines else head_of(orig, rules, family=p.family)
             kinds["aggr"][(p.family, _kind(shown))] += 1
             if not args.summary:
                 print(f"    aggr  {n:>5}: {shown}")

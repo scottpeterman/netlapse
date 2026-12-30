@@ -49,17 +49,37 @@ secrets:
 | `precise` | the secret value matched by a rule; the rest of the line is kept |
 | `aggressive` | every line that looks sensitive, whole (`<<nl:l:…>>`, indentation kept); precise rules still run on the other lines |
 
-Rules live in `netlapse/definitions/secrets.yaml`, one regex per rule, in
-two families: `junos` and `ios_like` (EOS, IOS, IOS-XE, NX-OS). Precise mode
+### Platforms
+
+| Platform | Rules | Checked against |
+|---|---|---|
+| Junos, Arista EOS | `junos`, `ios_like` | configs from real networks |
+| Cisco IOS, IOS-XE, NX-OS | `ios_like` | synthetic configs |
+| Aruba AOS-CX | `aoscx` | sample captures from real switches in Oxidized's test data |
+| ArubaOS-Switch (ProCurve) | `procurve` | the same, with `include-credentials` and `encrypt-credentials` |
+| HPE Comware 5 and 7 | `comware` | command references only; no real config yet |
+| anything else | `ios_like` | nothing: treat it as not covered |
+
+Whatever the platform, run the survey below on your own configs before
+relying on this. On Comware and any platform not listed, use `aggressive` as
+well and read through a few scrubbed configs: a line no pattern recognizes is
+neither scrubbed nor reported.
+
+Rules live in `netlapse/definitions/secrets.yaml`, one regex per rule, by
+family. For Junos and the IOS-like platforms, precise mode
 covers Junos `$N$` secrets and hashes, set-form SNMP communities and URL
 credentials; on the IOS-like side typed and plain secrets/passwords, SNMP
 communities and v3 auth/priv keys, TACACS/RADIUS keys, key-strings,
 OSPF/IS-IS/NTP keys, IKE and keyring pre-shared keys, VRRP/HSRP, PPP,
-`server-key`, `wpa-psk` and EOS transceiver license keys. Coverage was
+`server-key`, `wpa-psk` and EOS transceiver license keys. On the HPE platforms
+it covers local user passwords, SNMP communities and v3 keys, RADIUS and
+TACACS+ keys, and OSPF, BGP, NTP and key-chain keys, plus 802.1X supplicant
+and MACsec keys and the credentials pre-shared key on ArubaOS-Switch. Coverage was
 cross-checked against Oxidized's model secret patterns (Apache-2.0); unlike
 Oxidized, nothing is discarded.
 
-`sensitive` and `not_secret` in the same file drive aggressive mode and the
+`sensitive` and `not_secret` in the same file, with per-platform additions
+in `family_sensitive` and `family_not_secret`, drive aggressive mode and the
 leak check: a line that looks sensitive and was left without a token in
 precise mode is reported, by line number and only up to its sensitive
 keyword. Junos BGP community references (`from community`, `route …
@@ -193,6 +213,10 @@ That is the trade this feature makes; there is no recovery path around it.
 
 ## Not covered yet
 
+- AOS-CX, ArubaOS-Switch and Comware configs scrubbed before these platforms
+  had their own rules: `migrate` skips a version that is already scrubbed, so
+  those versions can still hold secrets in clear. Delete them, or keep that
+  data directory as private as an unscrubbed one.
 - Migrating a **git** storage backend: its plaintext lives in commit history,
   which `migrate` does not rewrite.
 - Collect Now reporting a refused config in the UI.
