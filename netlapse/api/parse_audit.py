@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from netlapse.parser.engine import ParseResult, is_unparsed_capture
+from netlapse.storage.backend import DERIVED_CAPTURE_TYPES
 from netlapse.storage.backend import Snapshot
 
 logger = logging.getLogger(__name__)
@@ -268,6 +269,8 @@ def reparse(request: Request, body: ReparseRequest):
     db = request.app.state.db
     storage = request.app.state.storage
     ct = body.capture_type
+    if ct in DERIVED_CAPTURE_TYPES:
+        raise HTTPException(status_code=400, detail=f"{ct} is computed by netlapse, there is nothing to parse")
 
     # Resolve the target device set.
     if body.device_ids:

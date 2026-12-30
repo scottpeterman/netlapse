@@ -44,6 +44,7 @@ DEFAULTS = {
     "captures": {"routes": "routes", "lldp": "lldp", "addresses": ["ip_interfaces", "interfaces"],
                  "config": "config"},
     "stale_minutes": 120,
+    "track": {"enabled": True, "sites": [], "paths": True, "max_endpoints": 300},
 }
 
 
@@ -94,6 +95,10 @@ class ForwardingConfig:
     lldp_capture: str
     address_captures: List[str]
     stale_minutes: int
+    track_enabled: bool
+    track_sites: List[str]
+    track_paths: bool
+    track_max_endpoints: int
     source_path: str = ""
     raw: dict = field(default_factory=dict)
 
@@ -147,6 +152,8 @@ class ForwardingConfig:
             lldp_capture=d["captures"]["lldp"],
             address_captures=list(d["captures"]["addresses"] or []),
             stale_minutes=int(d["stale_minutes"]),
+            track_enabled=bool(d["track"]["enabled"]), track_sites=list(d["track"].get("sites") or []),
+            track_paths=bool(d["track"]["paths"]), track_max_endpoints=int(d["track"]["max_endpoints"]),
             source_path=source_path,
             raw=d,
         )

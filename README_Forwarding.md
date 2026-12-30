@@ -78,8 +78,10 @@ The view follows the app theme:
 | `GET /api/v1/forwarding/check?site=&as_of=` | per-device readiness |
 | `GET /api/v1/forwarding/report?site=&as_of=` | the standalone HTML report |
 | `GET /api/v1/forwarding/pairs.csv?site=&as_of=` | one row per directed pair |
+| `GET /api/v1/forwarding/hops.csv?site=&as_of=` | one row per next hop of every path, see [Diffing exports](#diffing-exports) |
+| `GET /api/v1/forwarding/tracking` | change tracking: on or off, last run |
 
-All but `options` also take the endpoint scope: `roles`, `platforms` and `manufacturers` (comma-separated slugs), `dest_mode` (`vlan`, `subnet`, `loopback`, `list`) and `junos_nh` (`auto`, `fib`, `rib`). The CLI has the same as `--role`, `--platform`, `--manufacturer`, `--dest` and `--junos-nh`.
+All but `options` and `tracking` also take the endpoint scope: `roles`, `platforms` and `manufacturers` (comma-separated slugs), `dest_mode` (`vlan`, `subnet`, `loopback`, `list`) and `junos_nh` (`auto`, `fib`, `rib`). The CLI has the same as `--role`, `--platform`, `--manufacturer`, `--dest` and `--junos-nh`.
 
 The model is built once per (sites, scope, as_of) and cached. For "latest" the cache key includes the modification time of every in-scope route, LLDP and address capture (and config, for `junos_nh: auto`), so the first request after a collection run rebuilds and the rest reuse it; `refresh=1` forces a rebuild. A trace between endpoint subnets uses the cached model. A trace to or from anything else (a transit prefix, an Internet address, a spine) loads that address's covering routes in a one-off model, which takes about as long as a cold build.
 
@@ -89,6 +91,41 @@ netlapse forwarding trace tor424.iad2 10.7.22.10
 netlapse forwarding matrix --site iad1 --site iad2 --out-dir forwarding_out
 netlapse forwarding matrix --site iad1 --role core,router --dest loopback --out-dir cores
 netlapse forwarding matrix --as-of 2026-11-20T12:00:00Z --out-dir before
+```
+
+## Change tracking
+
+Forwarding is versioned like a config. After a collection run, netlapse builds the model over the latest captures and stores the result per device as two captures of its own:
+
+| Capture | On | One record per destination |
+|---|---|---|
+| `forwarding` | every modeled device | decision, matching route, protocol, next hops and the device each leads to |
+| `forwarding-paths` | endpoints | status, where it ends, hops, fanout, ECMP path count, devices at each hop |
+
+`forwarding` changes on the device that changed, `forwarding-paths` on every endpoint whose path it moved. A spine that drops one route is one `forwarding` change and a `forwarding-paths` change per leaf that used it. An MLAG pair's paths are stored under each member.
+
+They behave like any other capture: the Changes page, version history, semantic diff and as-of all work, and the dashboard counts devices whose `forwarding` changed in the last 48 hours. The first run stores a baseline, which the Changes page lists as new and the dashboard doesn't count. Route ages, metrics and capture times are left out, so a route that flapped and came back the same is not a change. Adding or renumbering an endpoint's subnet is a change on every device, because each now forwards to a new destination.
+
+A run starts 30 seconds after the last job that feeds the model (`routes`, `lldp`, `ip_interfaces`, `interfaces`, `config`) and never while a `routes` job is running. Collect Now triggers one too. If a device's route table stops parsing, its last readable one is used and the log says so.
+
+Settings are in `forwarding.yaml`. An existing deployment keeps its own copy of that file and gets these defaults without editing it:
+
+```yaml
+  track:
+    enabled: true
+    sites: []            # all
+    paths: true          # forwarding-paths too
+    max_endpoints: 300   # no forwarding-paths above this
+```
+
+### Diffing exports
+
+`hops.csv` (**Hops CSV** on the page, and written by `netlapse forwarding matrix`) lists every path hop by hop: source, destination, hop number, device, decision, matching route, protocol, next hop, interface, next device and how the next hop was resolved. Rows are sorted and carry no timestamps, so two exports of the same forwarding are identical files:
+
+```
+netlapse forwarding matrix --site iad1 --as-of 2026-11-20T12:00:00Z --out-dir before
+netlapse forwarding matrix --site iad1 --out-dir after
+diff before/hops.csv after/hops.csv
 ```
 
 ## What the model needs

@@ -273,6 +273,52 @@ def trace_both(model: ForwardingModel, src: str, dest: str) -> dict:
     return out
 
 
+def path_layers(actions: Dict[str, dict], start: List[str]) -> List[List[str]]:
+    """Devices by first hop count reached, from the starting devices on."""
+    layers, seen, frontier = [list(start)], set(start), list(start)
+    while frontier and len(layers) < 64:
+        nxt = []
+        for n in frontier:
+            a = actions.get(n, {})
+            for x in a.get("x", []) if a.get("t") == "fwd" else []:
+                if x["k"] == "dev" and x["n"] not in seen:
+                    seen.add(x["n"])
+                    nxt.append(x["n"])
+        if nxt:
+            layers.append(nxt)
+        frontier = nxt
+    return layers
+
+
+HOP_COLUMNS = ["src", "src_subnet", "dst", "dst_subnet", "hop", "device", "decision", "route", "match", "protocol",
+               "next_hop", "interface", "next_device", "resolved_by"]
+
+
+def hop_rows(data: dict):
+    """The matrix hop by hop, one row per next hop, from MatrixResult.to_dict.
+
+    Sorted, with no build or capture times, so exports of the same forwarding
+    are the same file and two exports can be diffed line by line.
+    """
+    tors = {t["name"]: t for t in data["tors"]}
+    for key in sorted(data["pairs"], key=lambda k: k.split("|", 1)):
+        src, dst = key.split("|", 1)
+        actions = data["actions"].get(dst, {})
+        for hop, layer in enumerate(path_layers(actions, tors[src].get("members") or [src])):
+            for dev in sorted(layer):
+                a = actions[dev]
+                base = [src, tors[src]["subnet"], dst, tors[dst]["subnet"], hop, dev,
+                        {"fwd": "forward", "delivers": "deliver"}.get(a["t"], a["t"]),
+                        a.get("p", ""), a.get("c", ""), a.get("proto", "")]
+                if a["t"] != "fwd":
+                    yield base + ["", a.get("if", ""), "", ""]
+                    continue
+                for nh, ifn, to, how in sorted({(x.get("nh") or "", x.get("if") or "",
+                                                 x["n"] if x["k"] == "dev" else f"EXIT {x['n']}", x["how"])
+                                                for x in a["x"]}):
+                    yield base + [nh, ifn, to, how]
+
+
 def trace(model: ForwardingModel, src: str, dest: str) -> dict:
     """
     Offline fibtrace: src device -> destination IP (or prefix, or endpoint name).
@@ -322,19 +368,7 @@ def trace(model: ForwardingModel, src: str, dest: str) -> dict:
     s = _walk_from(model, actions, node, lambda n: model.action(n, dint, dplen))
     out = _summary(model, actions, node, dst_node, s)
 
-    start = list(model.members(node))
-    layers, seen, frontier = [start], set(start), start
-    while frontier and len(layers) < 64:
-        nxt = []
-        for n in frontier:
-            a = actions.get(n, {})
-            for x in a.get("x", []) if a.get("t") == "fwd" else []:
-                if x["k"] == "dev" and x["n"] not in seen:
-                    seen.add(x["n"])
-                    nxt.append(x["n"])
-        if nxt:
-            layers.append(nxt)
-        frontier = nxt
+    layers = path_layers(actions, list(model.members(node)))
     out.update({"src": node, "dest": label, "dest_endpoint": dst_node,
                 "layers": [[{"device": n, "id": model.by_node[n].device.get("id"),
                              "site": model.site_of(n), **actions[n]} for n in layer] for layer in layers]})

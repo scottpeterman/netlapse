@@ -94,7 +94,7 @@ def _print_quality(meta):
 
 def cmd_matrix(ns) -> int:
     from netlapse.forwarding.report import render_html
-    from netlapse.forwarding.walk import build_matrix
+    from netlapse.forwarding.walk import HOP_COLUMNS, build_matrix, hop_rows
 
     model = _model(ns)
     result = build_matrix(model, progress=_progress(ns.quiet))
@@ -114,6 +114,11 @@ def cmd_matrix(ns) -> int:
                         p["sym"], " ".join(p["only_fwd"]), " ".join(p["only_rev"]),
                         " ".join(p["dep_devs"]), " | ".join(p["exits"])])
 
+    with open(out / "hops.csv", "w", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(HOP_COLUMNS)
+        w.writerows(hop_rows(data))
+
     m = result.meta
     sc = m.get("scope") or {}
     print("endpoints: " + ", ".join(f"{k}={','.join(v) if isinstance(v, list) else v}"
@@ -127,7 +132,7 @@ def cmd_matrix(ns) -> int:
     if single:
         print(f"single first hop to every destination ({len(single)}): " + ", ".join(single))
     _print_quality(m)
-    print(f"wrote {out / 'matrix.html'}, {out / 'matrix.json'}, {out / 'pairs.csv'}")
+    print(f"wrote {out / 'matrix.html'}, {out / 'matrix.json'}, {out / 'pairs.csv'}, {out / 'hops.csv'}")
     return 0
 
 

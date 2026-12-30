@@ -229,7 +229,9 @@ class Scheduler:
         credential_fallback: Optional[List[str]] = None,
         proxy_config: Optional[Dict[str, Any]] = None,
         internal_token: Optional[str] = None,
+        forwarding_tracker=None,
     ):
+        self.forwarding_tracker = forwarding_tracker
         self.db = db                    # shared thread-safe instance
         self.vault = vault
         self.storage = storage
@@ -300,6 +302,8 @@ class Scheduler:
             asyncio.create_task(self._poll_loop()),
             asyncio.create_task(self._queue_consumer()),
         ]
+        if self.forwarding_tracker is not None:
+            self._tasks.append(asyncio.create_task(self._tracking_loop()))
         logger.info(
             "Scheduler started (poll=%ds, workers=%d)",
             self._poll_interval, self._max_workers,
@@ -463,6 +467,35 @@ class Scheduler:
                 logger.exception("Poll loop error")
 
             await asyncio.sleep(self._poll_interval)
+
+    # ------------------------------------------------------------------
+    # Internal: forwarding change tracking
+    # ------------------------------------------------------------------
+
+    async def _tracking_loop(self):
+        """Once the jobs that feed the forwarding model are done, compare what
+        it says with last time. Runs off the event loop and off the collection
+        workers: a build takes seconds to a minute on a big fleet."""
+        while self._running:
+            await asyncio.sleep(self._poll_interval)
+            try:
+                await self.loop.run_in_executor(None, self._track_if_due)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Forwarding tracking failed")
+
+    def _track_if_due(self):
+        if not self.forwarding_tracker.due(list(self._active_jobs)):
+            return
+        result = self.forwarding_tracker.run()
+        self._broadcast("forwarding_tracked", {
+            "ok": result["ok"], "changed": len({c["device"] for c in result["changed"]}),
+        })
+
+    def _collected(self, capture_types):
+        if self.forwarding_tracker is not None:
+            self.forwarding_tracker.collected(capture_types)
 
     # ------------------------------------------------------------------
     # Internal: queue consumer
@@ -764,6 +797,8 @@ class Scheduler:
             datetime.now(timezone.utc) + timedelta(seconds=interval)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
         db.update_job_schedule(job_slug, now_iso, next_run)
+        if success_count:
+            self._collected([capture_type])
 
         # ── Broadcast completion ─────────────────────────────────────
         self._broadcast("collection_complete", {
@@ -899,6 +934,8 @@ class Scheduler:
 
             tracker.phase(request_id, "storing")
             stored = _record_result(self.db, self.storage, result)
+            if stored:
+                self._collected({s.capture_type for s in result.snapshots or []})
 
             # ── Outcome ────────────────────────────────────────────────
             if not result.success:
