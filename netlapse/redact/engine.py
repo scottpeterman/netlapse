@@ -52,13 +52,25 @@ class Rules:
     default_family: str
     sensitive: re.Pattern
     not_secret: List[re.Pattern]
+    # Extra patterns for one family only, on top of the shared two.
+    family_sensitive: Dict[str, re.Pattern] = field(default_factory=dict)
+    family_not_secret: Dict[str, List[re.Pattern]] = field(default_factory=dict)
 
     def for_platform(self, platform: Optional[str]) -> Tuple[str, List[Rule]]:
         fam = self.platforms.get(platform or "", self.default_family)
         return fam, self.families.get(fam, [])
 
-    def is_sensitive(self, line: str) -> bool:
-        return bool(self.sensitive.search(line)) and not any(p.search(line) for p in self.not_secret)
+    def sensitive_match(self, line: str, family: Optional[str] = None) -> Optional[re.Match]:
+        """The first sensitive word on the line, by the shared or the family's pattern."""
+        extra = self.family_sensitive.get(family or "")
+        hits = [m for m in (self.sensitive.search(line), extra.search(line) if extra else None) if m]
+        return min(hits, key=lambda m: m.end()) if hits else None
+
+    def is_sensitive(self, line: str, family: Optional[str] = None) -> bool:
+        if self.sensitive_match(line, family) is None:
+            return False
+        skip = self.not_secret + self.family_not_secret.get(family or "", [])
+        return not any(p.search(line) for p in skip)
 
 
 @dataclass
@@ -98,6 +110,9 @@ def load_rules(path: Optional[Path] = None) -> Rules:
         default_family=data.get("default_family", "ios_like"),
         sensitive=re.compile(data["sensitive"]),
         not_secret=[re.compile(p) for p in data.get("not_secret") or []],
+        family_sensitive={f: re.compile(p) for f, p in (data.get("family_sensitive") or {}).items()},
+        family_not_secret={f: [re.compile(p) for p in ps or []]
+                           for f, ps in (data.get("family_not_secret") or {}).items()},
     )
 
 
@@ -111,10 +126,10 @@ def _split_ending(line: str) -> Tuple[str, str]:
     return body, line[len(body):]
 
 
-def head_of(body: str, rules: "Rules", max_words: int = 8) -> str:
+def head_of(body: str, rules: "Rules", max_words: int = 8, family: Optional[str] = None) -> str:
     """The line up to and including its first sensitive word: enough to see
     what kind of line it is, never what follows the keyword (the secret)."""
-    m = rules.sensitive.search(body)
+    m = rules.sensitive_match(body, family)
     cut = body[: m.end()] if m else body
     words = cut.split()
     if not m:
@@ -154,7 +169,7 @@ def scrub(text: str, platform: Optional[str], mode: str, key: bytes,
     out: List[str] = []
     for n, line in enumerate(text.splitlines(keepends=True), 1):
         body, ending = _split_ending(line)
-        if mode == "aggressive" and rules.is_sensitive(body):
+        if mode == "aggressive" and rules.is_sensitive(body, family):
             indent = body[: len(body) - len(body.lstrip())]
             content = body[len(indent):]
             tok = _token(key, "l", content)
@@ -174,8 +189,8 @@ def scrub(text: str, platform: Optional[str], mode: str, key: bytes,
                 new = new[:s] + tok + new[e:]
             out.append(new + ending)
             continue
-        if mode == "precise" and rules.is_sensitive(body):
-            result.leaks.append(Leak(n, head_of(body, rules)))
+        if mode == "precise" and rules.is_sensitive(body, family):
+            result.leaks.append(Leak(n, head_of(body, rules, family=family)))
         out.append(line)
 
     result.text = "".join(out)
