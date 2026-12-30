@@ -28,6 +28,7 @@ Planted findings
     leaf12.den2               subnet never advertised; core2 has a Reject
                               10.20.0.0/16: black hole.
     leaf20.den2 (Junos)       uplink is an SVI, resolved by address ownership.
+    leaf10.den2, leaf11.den2  MLAG pair: one data VLAN on both, one endpoint.
     edge2.den1                route capture 8 hours behind: stale.
   Topology
     leaf17.den1               new since two days ago: two uplinks added.
@@ -417,6 +418,8 @@ def build(before: bool) -> Lab:
 
     def subnet(name):
         num = int(name[4:6])
+        if name == "leaf11.den2":
+            num = 10    # MLAG pair with leaf10.den2: the same data VLAN
         third = {"den1": 10, "den2": 20, "ams1": 30}[name.split(".")[1]]
         return f"10.{third}.{num}.0/24"
 
@@ -476,12 +479,15 @@ def build(before: bool) -> Lab:
         own_if, mgmt_if = ("irb.500", "irb.99") if junos else ("Vlan500", "Vlan99")
         sn = subnet(n)
         base = sn.rsplit(".", 1)[0]
-        L.iface(n, own_if, "servers", base + ".1/24")
+        # The MLAG pair's SVIs share a subnet, so each has its own address
+        # and its own servers in it.
+        svi, first = {"leaf10.den2": (2, 1), "leaf11.den2": (3, 4)}.get(n, (1, 1))
+        L.iface(n, own_if, "servers", f"{base}.{svi}/24")
         L.iface(n, mgmt_if, "mgmt", f"10.99.{L.index[n]}.1/16")
         L.rt(n, sn, kind="conn", proto="C", ifname=own_if)
         L.rt(n, "10.99.0.0/16", kind="conn", proto="C", ifname=mgmt_if)
         for k in range(1, 4):
-            L.server(n, f"ge-0/0/{k}" if junos else f"Ethernet{k}", k, base)
+            L.server(n, f"ge-0/0/{k}" if junos else f"Ethernet{k}", first + k - 1, base)
     for leaf in pod_a:
         if leaf in broken:
             L.rt(leaf, "0.0.0.0/0", [L.via(leaf, "Ethernet50/1")], proto="B I")
@@ -520,6 +526,10 @@ def build(before: bool) -> Lab:
          proto="OSPF", sel=[">", ">"])
     L.rt("core1.den1", "0.0.0.0/0", [L.via("core1.den1", "et-0/0/10"), L.via("core1.den1", "et-0/0/11")],
          proto="OSPF", sel=[">", ">"])
+    # spine2.den1's loopback, so a trace from spine2 has a way back
+    lo = f"10.255.255.{L.index['spine2.den1']}/32"
+    L.rt("spine1.den1", lo, [L.via("spine1.den1", "Ethernet30/1")], proto="O")
+    L.rt("core1.den1", lo, [L.via("core1.den1", "et-0/0/2")], proto="OSPF")
     # ── den1 edges ──
     L.transit = {
         "edge1.den1": [("198.51.100.1", "et-0/1/0.0", "64500", "TRANSIT-A"), ("203.0.113.9", "et-0/1/1.0", "64510", "TRANSIT-B")],
@@ -543,7 +553,10 @@ def build(before: bool) -> Lab:
     for s in ("spine1.den2", "spine2.den2"):
         for leaf in den2:
             n = int(leaf[4:6])
-            if leaf == "leaf12.den2":
+            if leaf in ("leaf11.den2", "leaf12.den2"):
+                continue
+            if leaf == "leaf10.den2":
+                L.rt(s, subnet(leaf), [L.via(s, "Ethernet10/1"), L.via(s, "Ethernet11/1")], proto="O")
                 continue
             port = leaf09_port if (s == "spine1.den2" and leaf == "leaf09.den2") else f"Ethernet{n}/1"
             L.rt(s, subnet(leaf), [L.via(s, port)], proto="O")
@@ -551,7 +564,7 @@ def build(before: bool) -> Lab:
     L.rt("spine1.den2", "10.20.20.0/24", [("10.20.200.20", "Vlan200")], proto="B E")
     L.rt("spine2.den2", "10.20.20.0/24", [L.via("spine2.den2", "Ethernet30/1")], proto="O E2")
     for leaf in den2:
-        if leaf != "leaf12.den2":
+        if leaf not in ("leaf11.den2", "leaf12.den2"):
             L.rt("core2.den2", subnet(leaf), [L.via("core2.den2", "et-0/0/1"), L.via("core2.den2", "et-0/0/2")],
                  proto="OSPF", sel=[">", ">"])
     L.rt("core2.den2", "10.20.20.0/24", [L.via("core2.den2", "et-0/0/1")], proto="OSPF")

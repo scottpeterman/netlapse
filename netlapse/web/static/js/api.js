@@ -84,7 +84,7 @@ export const api = {
     roles:       ()         => request('/roles'),
     credentials: ()         => request('/credentials'),
     snapshots:   (id, opts={}) => request(`/devices/${id}/snapshots?` + new URLSearchParams(opts)),
-    latest:      (id, type='config') => request(`/devices/${id}/snapshots/latest?capture_type=${type}`),
+    latest:      (id, type='config', include='raw,parsed') => request(`/devices/${id}/snapshots/latest?capture_type=${encodeURIComponent(type)}&include=${include}`),
     diff:        (id, type='config', from, to, mask=false, ignore=null) => {
         const p = new URLSearchParams({ capture_type: type });
         if (from) p.set('from_commit', from);
@@ -160,6 +160,7 @@ export const api = {
 
     // ── Forwarding model (offline trace + endpoint matrix) — q is a query string ──
     forwarding: {
+        options: (q) => request('/forwarding/options?' + q),
         matrix: (q) => request('/forwarding/matrix?' + q),
         trace:  (q) => request('/forwarding/trace?' + q),
         check:  (q) => request('/forwarding/check?' + q),

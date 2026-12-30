@@ -17,7 +17,7 @@
 import { api } from '../api.js';
 import {
     badge, code, timeAgo, formatTimestamp, escapeHtml, icons,
-    recordsToTSV, copyText, downloadCSV, exportFilename, flashButton,
+    recordsToTSV, copyText, downloadCSV, downloadFile, exportFilename, flashButton,
 } from '../components.js';
 
 let device = null;
@@ -902,12 +902,41 @@ function wirePills(callback) {
 // Fetch helper with cache
 // ══════════════════════════════════════════════════════════════
 
-async function fetchLatest(type) {
-    const key = `${device.id}:${type}`;
+// part: 'raw' or 'parsed'. Each tab fetches only what it shows: a big route
+// table is ~12 MB of raw text and ~12 MB of records.
+async function fetchLatest(type, part = 'raw') {
+    const key = `${device.id}:${type}:${part}`;
     if (_snapCache[key]) return _snapCache[key];
-    const snap = await api.latest(device.id, type);
+    const snap = await api.latest(device.id, type, part);
     _snapCache[key] = snap;
     return snap;
+}
+
+// A spinner with elapsed seconds while a capture loads; the timer stops by
+// itself once the panel is replaced or the page left.
+function loadingPanel(label) {
+    const id = 'ld-' + Math.random().toString(36).slice(2, 8);
+    const t0 = Date.now();
+    const timer = setInterval(() => {
+        const el = document.getElementById(id);
+        if (!el) { clearInterval(timer); return; }
+        const sec = Math.floor((Date.now() - t0) / 1000);
+        el.querySelector('.ld-time').textContent = sec ? `${sec}s` : '';
+        if (sec >= 3) el.querySelector('.ld-hint').style.display = '';
+    }, 500);
+    return `
+        <style>
+            .ld-wrap { display:flex; flex-direction:column; align-items:center; gap:8px; padding:56px 20px; color:var(--text-muted); font-size:13px; }
+            .ld-row { display:flex; align-items:center; gap:10px; }
+            .ld-spin { width:16px; height:16px; border:2px solid var(--border); border-top-color:var(--blue);
+                       border-radius:50%; animation:ldspin .8s linear infinite; }
+            .ld-time { font-family:var(--font-mono); color:var(--text-faint); min-width:28px; }
+            @keyframes ldspin { to { transform:rotate(360deg); } }
+        </style>
+        <div class="card"><div class="ld-wrap" id="${id}">
+            <div class="ld-row"><span class="ld-spin"></span><span>${escapeHtml(label)}</span><span class="ld-time"></span></div>
+            <div class="ld-hint text-faint fs-11" style="display:none">Large captures (full route tables) take a while to fetch and lay out.</div>
+        </div></div>`;
 }
 
 
@@ -916,12 +945,12 @@ async function fetchLatest(type) {
 // ══════════════════════════════════════════════════════════════
 
 async function loadRaw(el) {
-    el.innerHTML = renderPills(captureType) + '<div id="raw-content"><div class="loading">Loading…</div></div>';
+    el.innerHTML = renderPills(captureType) + `<div id="raw-content">${loadingPanel(`Loading ${captureType} output…`)}</div>`;
     wirePills(() => loadRaw(el));
 
     const target = document.getElementById('raw-content');
     try {
-        const snap = await fetchLatest(captureType);
+        const snap = await fetchLatest(captureType, 'raw');
         target.innerHTML = `
             <div class="card">
                 <div class="card-head-alt">
@@ -935,11 +964,99 @@ async function loadRaw(el) {
                         ${snap.template_name ? `${escapeHtml(snap.template_name)} · score ${snap.template_score}` : 'no template match'}
                     </span>
                 </div>
-                <pre class="config-pre">${escapeHtml(snap.raw_text || '(empty)')}</pre>
+                <div id="raw-body"></div>
             </div>`;
+        renderRawBody(document.getElementById('raw-body'), snap.raw_text || '', snap);
     } catch {
         target.innerHTML = `<div class="card"><div class="empty-state">No ${escapeHtml(captureType)} data collected for this device yet.</div></div>`;
     }
+}
+
+
+// Raw output of a full route table is hundreds of thousands of lines: one
+// <pre> that size locks the browser up laying it out. Small captures (configs)
+// render whole; big ones a page at a time, with a find over every line and a
+// download of the complete text.
+const RAW_WHOLE = 8000;
+const RAW_PAGE = 5000;
+const RAW_FIND_MAX = 2000;
+
+function renderRawBody(host, text, snap) {
+    const lines = text ? text.split('\n') : ['(empty)'];
+    if (lines.length <= RAW_WHOLE) {
+        const pre = document.createElement('pre');
+        pre.className = 'config-pre';
+        pre.textContent = text || '(empty)';
+        host.replaceChildren(pre);
+        return;
+    }
+    const total = lines.length;
+    host.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;padding:8px 20px;border-bottom:1px solid var(--border)">
+            <input class="input" id="raw-find" placeholder="Find lines (text or regex) in all ${total.toLocaleString()} lines…"
+                   autocomplete="off" spellcheck="false" style="width:360px">
+            <span class="text-faint fs-11" id="raw-find-status"></span>
+            <span style="flex:1"></span>
+            <button class="btn btn-sm" id="raw-dl" title="Download the complete output as a text file">${icons.download} Download</button>
+        </div>
+        <pre class="config-pre" id="raw-pre" style="max-height:600px"></pre>
+        <div style="display:flex;align-items:center;gap:10px;padding:8px 20px" class="text-faint fs-11">
+            <span id="raw-shown"></span><span id="raw-more-wrap"></span>
+        </div>`;
+    const pre = document.getElementById('raw-pre');
+    let shown = 0;
+    const page = () => {
+        const next = Math.min(total, shown + RAW_PAGE);
+        const chunk = lines.slice(shown, next).join('\n');
+        pre.append(document.createTextNode((shown ? '\n' : '') + chunk));
+        shown = next;
+        document.getElementById('raw-shown').textContent =
+            `Showing lines 1–${shown.toLocaleString()} of ${total.toLocaleString()}`;
+        const more = document.getElementById('raw-more-wrap');
+        more.innerHTML = shown < total
+            ? `<button class="btn btn-sm" id="raw-more">Show next ${Math.min(RAW_PAGE, total - shown).toLocaleString()}</button>`
+            : '';
+        const b = document.getElementById('raw-more');
+        if (b) b.onclick = page;
+    };
+    page();
+
+    let timer = null;
+    document.getElementById('raw-find').addEventListener('input', (e) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            const q = e.target.value.trim();
+            const st = document.getElementById('raw-find-status');
+            if (!q) {
+                pre.textContent = '';
+                shown = 0;
+                st.textContent = '';
+                page();
+                return;
+            }
+            let test;
+            try { const rx = new RegExp(q, 'i'); test = (l) => rx.test(l); }
+            catch { const lq = q.toLowerCase(); test = (l) => l.toLowerCase().includes(lq); }
+            const out = [];
+            let hits = 0;
+            const w = String(total).length;
+            for (let i = 0; i < total; i++) {
+                if (test(lines[i])) {
+                    hits++;
+                    if (out.length < RAW_FIND_MAX) out.push(String(i + 1).padStart(w) + '  ' + lines[i]);
+                }
+            }
+            pre.textContent = out.join('\n') || '(no matching lines)';
+            st.textContent = hits > RAW_FIND_MAX
+                ? `${hits.toLocaleString()} matching lines, first ${RAW_FIND_MAX.toLocaleString()} shown`
+                : `${hits.toLocaleString()} matching line${hits === 1 ? '' : 's'}`;
+            document.getElementById('raw-shown').textContent = '';
+            document.getElementById('raw-more-wrap').innerHTML = '';
+        }, 250);
+    });
+    document.getElementById('raw-dl').addEventListener('click', () => {
+        downloadFile(exportFilename([device.name, snap.capture_type || captureType], 'txt'), text, 'text/plain');
+    });
 }
 
 
@@ -948,12 +1065,12 @@ async function loadRaw(el) {
 // ══════════════════════════════════════════════════════════════
 
 async function loadParsed(el) {
-    el.innerHTML = renderPills(captureType) + '<div id="parsed-content"><div class="loading">Loading…</div></div>';
+    el.innerHTML = renderPills(captureType) + `<div id="parsed-content">${loadingPanel(`Loading parsed ${captureType}…`)}</div>`;
     wirePills(() => loadParsed(el));
 
     const target = document.getElementById('parsed-content');
     try {
-        const snap = await fetchLatest(captureType);
+        const snap = await fetchLatest(captureType, 'parsed');
         const records = snap.parsed_data?.records;
 
         if (!records || !records.length) {

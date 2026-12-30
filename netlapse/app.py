@@ -534,6 +534,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Route tables, parsed captures and forwarding matrices run to tens of MB of
+# JSON; gzip them when the client asks (browsers do; an Oxidized/LibreNMS
+# client that doesn't send Accept-Encoding gets them as before). Level 5:
+# most of the size win for a fraction of level 9's CPU.
+from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
+app.add_middleware(GZipMiddleware, minimum_size=64 * 1024, compresslevel=5)
+
 # Mount API routers
 app.include_router(oxidized_router)
 app.include_router(native_router)

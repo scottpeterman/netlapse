@@ -21,11 +21,20 @@ juniper_junos_show_route
     Receive, Local). AGE now keeps the time part, so LOCALPREF is captured
     on lines like "5w2d 03:12:44, localpref 100".
 
-NEXT_HOP and INTERFACE become lists in both templates.
+hp_procurve_show_ip_route
+    A connected route's gateway is its VLAN name. A name with a space
+    ("USER VLAN") failed the parse of the whole route table. Same fields.
+
+NEXT_HOP and INTERFACE become lists in the EOS and Junos templates.
 
 Idempotent. Writes a .bak copy of the database before the first change.
 
     python tools/fix_route_templates.py ~/.netlapse/tfsm_templates.db
+
+That replaces each of these templates, your own edits to them included. Name
+the ones to fix to leave the others alone:
+
+    python tools/fix_route_templates.py ~/.netlapse/tfsm_templates.db hp_procurve_show_ip_route
 
 Then reparse stored route captures (parse audit reparse, dry run first).
 """
@@ -99,18 +108,42 @@ Skip
   ^${PREFIX}\s+${ACTIVE}\[${PROTOCOL}/${PREFERENCE}\]\s+${AGE} -> Active
   ^${PREFIX}\s+\S?\[ -> Skip
 """,
+    "hp_procurve_show_ip_route": r"""Value DESTINATION ([0-9./]+)
+Value GATEWAY ([0-9.]+|\S+(?: \S+)*?|)
+Value VLAN_NAME (\d*)
+Value TYPE ([A-Za-z]\S*)
+Value SUBTYPE (\S*)
+Value METRIC (\d+)
+Value DISTANCE (\d+)
+
+Start
+  ^.*IP Route Entries
+  ^.*Destination -> Route
+  ^\s*$$
+  ^. -> Error
+
+Route
+  ^\s*----
+  ^\s*${DESTINATION}\s+${GATEWAY}\s+${VLAN_NAME}\s+${TYPE}\s+${SUBTYPE}\s+${METRIC}\s+${DISTANCE}\s*$$ -> Record
+  ^\s*$$
+  ^. -> Error
+""",
 }
 
 
 def main(argv):
-    if len(argv) != 2:
+    if len(argv) < 2:
         print(__doc__)
         return 2
     db = Path(argv[1]).expanduser()
     if not db.exists():
         print(f"not found: {db}")
         return 1
-    names = tuple(FIXED)
+    names = tuple(argv[2:]) or tuple(FIXED)
+    unknown = [n for n in names if n not in FIXED]
+    if unknown:
+        print(f"no fix for: {', '.join(unknown)} (known: {', '.join(FIXED)})")
+        return 2
     conn = sqlite3.connect(str(db))
     rows = conn.execute(
         f"SELECT cli_command, textfsm_content FROM templates WHERE cli_command IN ({','.join('?' * len(names))})",

@@ -150,3 +150,39 @@ def test_restore_places_keys_and_old_archives_leave_them(inst):
     stage_restore(stripped, paths)
     apply_pending_restore(conf)
     assert pub.read_bytes() == original_pub and token.exists()
+
+
+def test_forwarding_yaml_is_backed_up_and_older_archives_leave_it(inst):
+    root, conf, cfg, _ = inst
+    paths = resolve_state_paths(conf)
+    before = create_backup(paths, "none", label="before")
+    fwd = root / "forwarding.yaml"
+    fwd.write_text("forwarding: {vrf: BLUE}\n")
+    arch = Path(create_backup(paths, "none", label="with")["path"])
+    assert "state/definitions/forwarding.yaml" in members(arch)
+
+    fwd.write_text("changed\n")
+    stage_restore(arch, paths)
+    apply_pending_restore(conf)
+    assert fwd.read_text() == "forwarding: {vrf: BLUE}\n"
+
+    # an archive from before netlapse backed the file up says nothing about it
+    old = arch.with_name("netlapse-20260101T000000Z-legacy-none.tar.gz")
+    with tarfile.open(before["path"]) as src, tarfile.open(old, "w:gz") as dst:
+        for m in src.getmembers():
+            if m.name == "manifest.json":
+                man = json.load(src.extractfile(m))
+                del man["components"]["definitions_covered"]
+                blob = json.dumps(man).encode()
+                m.size = len(blob)
+                dst.addfile(m, __import__("io").BytesIO(blob))
+            else:
+                dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+    stage_restore(old, paths)
+    apply_pending_restore(conf)
+    assert fwd.is_file()
+
+    # one that covers it and had none restores to having none
+    stage_restore(Path(before["path"]), paths)
+    apply_pending_restore(conf)
+    assert not fwd.exists()
