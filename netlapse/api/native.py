@@ -85,7 +85,7 @@ def health(request: Request):
         status="ok",
         version=__version__,
         uptime_seconds=round(_get_uptime(), 1),
-        storage_backend=type(storage).__name__,
+        storage_backend=type(getattr(storage, "backend", storage)).__name__,
         devices_total=len(devices),
         devices_active=len(active),
         jobs_total=len(jobs),

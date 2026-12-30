@@ -57,7 +57,9 @@ class CaptureReader:
     def __init__(self, storage: StorageBackend, as_of: Optional[datetime] = None):
         self.storage = storage
         self.as_of = as_of
-        self._kind = type(storage).__name__
+        # Behind the secrets guard, .backend is the store that decides how
+        # history is read.
+        self._kind = type(getattr(storage, "backend", storage)).__name__
         self._commit = None
         self._commit_resolved = False
 
